@@ -60,18 +60,26 @@ func PodcastPage(c *gin.Context) {
 
 		var podcast db.Podcast
 
-		if err := db.GetPodcastById(searchByIdQuery.Id, &podcast); err == nil {
+		// Load the podcast on its own and only the episodes on this page.
+		// It used to load every episode and slice the page out in memory.
+		if err := db.GetPodcastMetaById(searchByIdQuery.Id, &podcast); err == nil {
 			var pagination model.Pagination
 			if c.ShouldBindQuery(&pagination) == nil {
 				var page, count int
-				if page = pagination.Page; page == 0 {
+				if page = pagination.Page; page < 1 {
 					page = 1
 				}
-				if count = pagination.Count; count == 0 {
+				if count = pagination.Count; count < 1 {
 					count = 10
 				}
+				var podcastItems []db.PodcastItem
+				var total int64
+				if err := db.GetPodcastItemsPage(podcast.ID, page, count, &podcastItems, &total); err != nil {
+					c.JSON(http.StatusBadRequest, err)
+					return
+				}
 				setting := c.MustGet("setting").(*db.Setting)
-				totalCount := len(podcast.PodcastItems)
+				totalCount := int(total)
 				totalPages := int(math.Ceil(float64(totalCount) / float64(count)))
 				nextPage, previousPage := 0, 0
 				if page < totalPages {
@@ -81,14 +89,9 @@ func PodcastPage(c *gin.Context) {
 					previousPage = page - 1
 				}
 
-				from := (page - 1) * count
-				to := page * count
-				if to > totalCount {
-					to = totalCount
-				}
 				c.HTML(http.StatusOK, "episodes.html", gin.H{
 					"title":          podcast.Title,
-					"podcastItems":   podcast.PodcastItems[from:to],
+					"podcastItems":   podcastItems,
 					"setting":        setting,
 					"page":           page,
 					"count":          count,
@@ -118,8 +121,7 @@ func getItemsToPlay(itemIds []string, podcastId string, tagIds []string) []db.Po
 		items = *toAdd
 
 	} else if podcastId != "" {
-		pod := service.GetPodcastById(podcastId)
-		items = pod.PodcastItems
+		items = *service.GetAllPodcastItemsByPodcastIds([]string{podcastId})
 	} else if len(tagIds) != 0 {
 		tags := service.GetTagsByIds(tagIds)
 		var tagNames []string
@@ -148,8 +150,9 @@ func PlayerPage(c *gin.Context) {
 		items = *toAdd
 		totalCount = int64(len(items))
 	} else if hasPodcastId {
-		pod := service.GetPodcastById(podcastId)
-		items = pod.PodcastItems
+		var pod db.Podcast
+		db.GetPodcastMetaById(podcastId, &pod)
+		items = *service.GetAllPodcastItemsByPodcastIds([]string{podcastId})
 		title = "Playing: " + pod.Title
 		totalCount = int64(len(items))
 	} else if hasTagIds {
@@ -207,6 +210,9 @@ func BackupsPage(c *gin.Context) {
 		arr := strings.Split(file, string(os.PathSeparator))
 		name := arr[len(arr)-1]
 		subsplit := strings.Split(name, "_")
+		if len(subsplit) < 3 {
+			continue
+		}
 		dateStr := subsplit[2]
 		date, err := time.Parse("2006.01.02", dateStr)
 		if err == nil {
@@ -347,11 +353,11 @@ func GetOmpl(c *gin.Context) {
 }
 func UploadOpml(c *gin.Context) {
 	file, _, err := c.Request.FormFile("file")
-	defer file.Close()
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid request"})
 		return
 	}
+	defer file.Close()
 
 	buf := bytes.NewBuffer(nil)
 	if _, err := io.Copy(buf, file); err != nil {
@@ -375,7 +381,7 @@ func AddNewPodcast(c *gin.Context) {
 
 		_, err = service.AddPodcast(addPodcastData.Url)
 		if err == nil {
-			go service.RefreshEpisodes()
+			service.RefreshEpisodesAsync()
 			c.Redirect(http.StatusFound, "/")
 
 		} else {

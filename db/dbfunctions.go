@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akhilrex/podgrab/model"
@@ -30,12 +32,19 @@ func GetAllPodcasts(podcasts *[]Podcast, sorting string) error {
 	return result.Error
 }
 func GetAllPodcastItems(podcasts *[]PodcastItem) error {
-	result := DB.Preload("Podcast").Order("pub_date desc").Find(&podcasts)
+	// Used by the /rss feed of every episode. Only the columns the feed needs are
+	// loaded, and the parent podcast isn't preloaded because the feed doesn't use it.
+	result := DB.Select(rssColumns).Order("pub_date desc").Find(&podcasts)
 	return result.Error
 }
+
+// Columns used to build RSS feeds.
+var rssColumns = []string{"id", "podcast_id", "title", "summary", "episode_type", "duration", "pub_date", "file_size"}
+
 func GetAllPodcastItemsWithoutSize() (*[]PodcastItem, error) {
 	var podcasts []PodcastItem
-	result := DB.Where("file_size<=?", 0).Order("pub_date desc").Find(&podcasts)
+	result := DB.Select([]string{"id", "podcast_id", "download_status", "download_path", "file_url"}).
+		Where("file_size<=?", 0).Order("pub_date desc").Find(&podcasts)
 	return &podcasts, result.Error
 }
 
@@ -54,10 +63,7 @@ func getSortOrder(sorting model.EpisodeSort) string {
 	}
 }
 
-func GetPaginatedPodcastItemsNew(queryModel model.EpisodesFilter) (*[]PodcastItem, int64, error) {
-	var podcasts []PodcastItem
-	var total int64
-	query := DB.Debug().Preload("Podcast")
+func applyEpisodeFilters(query *gorm.DB, queryModel model.EpisodesFilter) *gorm.DB {
 	if queryModel.IsDownloaded != nil {
 		isDownloaded, err := strconv.ParseBool(*queryModel.IsDownloaded)
 		if err == nil {
@@ -90,54 +96,113 @@ func GetPaginatedPodcastItemsNew(queryModel model.EpisodesFilter) (*[]PodcastIte
 	if len(queryModel.PodcastIds) > 0 {
 		query = query.Where("podcast_id in ?", queryModel.PodcastIds)
 	}
+	return query
+}
 
-	totalsQuery := query.Order(getSortOrder(queryModel.Sorting)).Find(&podcasts)
-	totalsQuery.Count(&total)
+func GetPaginatedPodcastItemsNew(queryModel model.EpisodesFilter) (*[]PodcastItem, int64, error) {
+	var podcasts []PodcastItem
+	var total int64
 
-	result := query.Limit(queryModel.Count).Offset((queryModel.Page - 1) * queryModel.Count).Order("pub_date desc").Find(&podcasts)
+	// The old version loaded every matching episode (with its podcast) into
+	// memory just to count them, then ran the page query on the same mutated
+	// statement. Count in SQL and only load the requested page instead.
+	if err := applyEpisodeFilters(DB.Model(&PodcastItem{}), queryModel).Count(&total).Error; err != nil {
+		return &podcasts, 0, err
+	}
+
+	page, count := queryModel.Page, queryModel.Count
+	if page < 1 {
+		page = 1
+	}
+	if count < 1 {
+		count = 20
+	}
+	order := getSortOrder(queryModel.Sorting)
+	if order != "pub_date desc" {
+		order = order + ", pub_date desc"
+	}
+
+	result := applyEpisodeFilters(DB.Preload("Podcast"), queryModel).
+		Order(order).
+		Limit(count).
+		Offset((page - 1) * count).
+		Find(&podcasts)
 	return &podcasts, total, result.Error
 }
 
 func GetPaginatedPodcastItems(page int, count int, downloadedOnly *bool, playedOnly *bool, fromDate time.Time, podcasts *[]PodcastItem, total *int64) error {
-	query := DB.Preload("Podcast")
-	if downloadedOnly != nil {
-		if *downloadedOnly {
-			query = query.Where("download_status=?", Downloaded)
-		} else {
-			query = query.Where("download_status!=?", Downloaded)
+	filter := func(query *gorm.DB) *gorm.DB {
+		if downloadedOnly != nil {
+			if *downloadedOnly {
+				query = query.Where("download_status=?", Downloaded)
+			} else {
+				query = query.Where("download_status!=?", Downloaded)
+			}
 		}
-	}
-	if playedOnly != nil {
-		if *playedOnly {
-			query = query.Where("is_played=?", 1)
-		} else {
-			query = query.Where("is_played=?", 0)
+		if playedOnly != nil {
+			if *playedOnly {
+				query = query.Where("is_played=?", 1)
+			} else {
+				query = query.Where("is_played=?", 0)
+			}
 		}
-	}
-	if (fromDate != time.Time{}) {
-		query = query.Where("pub_date>=?", fromDate)
+		if (fromDate != time.Time{}) {
+			query = query.Where("pub_date>=?", fromDate)
+		}
+		return query
 	}
 
-	totalsQuery := query.Order("pub_date desc").Find(&podcasts)
-	totalsQuery.Count(total)
-
-	result := query.Limit(count).Offset((page - 1) * count).Order("pub_date desc").Find(&podcasts)
+	if err := filter(DB.Model(&PodcastItem{})).Count(total).Error; err != nil {
+		return err
+	}
+	if page < 1 {
+		page = 1
+	}
+	result := filter(DB.Preload("Podcast")).Order("pub_date desc").Limit(count).Offset((page - 1) * count).Find(podcasts)
 	return result.Error
 }
+
 func GetPaginatedTags(page int, count int, tags *[]Tag, total *int64) error {
-	query := DB.Preload("Podcasts")
-
-	result := query.Limit(count).Offset((page - 1) * count).Order("created_at desc").Find(&tags)
-
-	query.Count(total)
-
+	if err := DB.Model(&Tag{}).Count(total).Error; err != nil {
+		return err
+	}
+	if page < 1 {
+		page = 1
+	}
+	result := DB.Preload("Podcasts").Limit(count).Offset((page - 1) * count).Order("created_at desc").Find(tags)
 	return result.Error
 }
+
 func GetPodcastById(id string, podcast *Podcast) error {
 
 	result := DB.Preload("PodcastItems", func(db *gorm.DB) *gorm.DB {
 		return db.Order("podcast_items.pub_date DESC")
 	}).First(&podcast, "id=?", id)
+	return result.Error
+}
+
+// GetPodcastMetaById loads a podcast without its episodes. Most callers only
+// need the title, URL or image; loading every episode (with its full summary)
+// for things like the cover image endpoint was one of the heaviest parts of
+// rendering the home page.
+func GetPodcastMetaById(id string, podcast *Podcast) error {
+	result := DB.First(podcast, "id=?", id)
+	return result.Error
+}
+
+// GetPodcastItemsPage returns one page of a podcast's episodes, newest first.
+func GetPodcastItemsPage(podcastId string, page, count int, items *[]PodcastItem, total *int64) error {
+	if err := DB.Model(&PodcastItem{}).Where("podcast_id = ?", podcastId).Count(total).Error; err != nil {
+		return err
+	}
+	if page < 1 {
+		page = 1
+	}
+	result := DB.Where("podcast_id = ?", podcastId).
+		Order("pub_date desc").
+		Limit(count).
+		Offset((page - 1) * count).
+		Find(items)
 	return result.Error
 }
 
@@ -176,17 +241,34 @@ func GetAllPodcastItemsByPodcastIds(podcastIds []string, podcastItems *[]Podcast
 func GetAllPodcastItemsByIds(podcastItemIds []string) (*[]PodcastItem, error) {
 	var podcastItems []PodcastItem
 
-	var sb strings.Builder
-
-	sb.WriteString("\n CASE ID \n")
-
-	for i, v := range podcastItemIds {
-		sb.WriteString(fmt.Sprintf("WHEN '%v' THEN %v \n", v, i+1))
+	// The ids come from the request. They used to be pasted straight into an
+	// ORDER BY ... CASE expression, which allowed SQL injection; keep the
+	// requested order by sorting in Go instead.
+	result := DB.Preload(clause.Associations).Where("id in ?", podcastItemIds).Find(&podcastItems)
+	if result.Error != nil {
+		return &podcastItems, result.Error
 	}
 
-	sb.WriteString(fmt.Sprintln("END"))
+	position := make(map[string]int, len(podcastItemIds))
+	for i, id := range podcastItemIds {
+		if _, ok := position[id]; !ok {
+			position[id] = i
+		}
+	}
+	sort.SliceStable(podcastItems, func(i, j int) bool {
+		return position[podcastItems[i].ID] < position[podcastItems[j].ID]
+	})
+	return &podcastItems, nil
+}
 
-	result := DB.Debug().Preload(clause.Associations).Where("id in ?", podcastItemIds).Order(sb.String()).Find(&podcastItems)
+// GetRssItemsByPodcastIds loads the episodes of the given podcasts with only the
+// columns that RSS feeds need.
+func GetRssItemsByPodcastIds(podcastIds []string) (*[]PodcastItem, error) {
+	var podcastItems []PodcastItem
+	if len(podcastIds) == 0 {
+		return &podcastItems, nil
+	}
+	result := DB.Select(rssColumns).Where("podcast_id in ?", podcastIds).Order("pub_date desc").Find(&podcastItems)
 	return &podcastItems, result.Error
 }
 
@@ -219,7 +301,8 @@ func GetAllPodcastItemsToBeDownloaded() (*[]PodcastItem, error) {
 }
 func GetAllPodcastItemsAlreadyDownloaded() (*[]PodcastItem, error) {
 	var podcastItems []PodcastItem
-	result := DB.Preload(clause.Associations).Where("download_status=?", Downloaded).Find(&podcastItems)
+	result := DB.Select([]string{"id", "podcast_id", "download_path", "download_status"}).
+		Where("download_status=?", Downloaded).Find(&podcastItems)
 	return &podcastItems, result.Error
 }
 
@@ -274,7 +357,7 @@ func ForceSetLastEpisodeDate(podcastId string) {
 
 func TogglePodcastPauseStatus(podcastId string, isPaused bool) error {
 
-	tx := DB.Debug().Exec("update podcasts set is_paused = @isPaused where id = @id", sql.Named("id", podcastId), sql.Named("isPaused", isPaused))
+	tx := DB.Exec("update podcasts set is_paused = @isPaused where id = @id", sql.Named("id", podcastId), sql.Named("isPaused", isPaused))
 	return tx.Error
 }
 
@@ -283,6 +366,14 @@ func GetPodcastItemsByPodcastIdAndGUIDs(podcastId string, guids []string) (*[]Po
 	result := DB.Preload(clause.Associations).Where(&PodcastItem{PodcastID: podcastId}).Where("guid IN ?", guids).Find(&podcastItems)
 	return &podcastItems, result.Error
 }
+
+// GetPodcastItemGUIDsByPodcastId returns the GUIDs of every stored episode of a podcast.
+func GetPodcastItemGUIDsByPodcastId(podcastId string) ([]string, error) {
+	var guids []string
+	result := DB.Model(&PodcastItem{}).Where("podcast_id = ?", podcastId).Pluck("guid", &guids)
+	return guids, result.Error
+}
+
 func GetPodcastItemByPodcastIdAndGUID(podcastId string, guid string, podcastItem *PodcastItem) error {
 
 	result := DB.Preload(clause.Associations).Where(&PodcastItem{PodcastID: podcastId, GUID: guid}).First(&podcastItem)
@@ -304,6 +395,25 @@ func CreatePodcastItem(podcastItem *PodcastItem) error {
 	return tx.Error
 }
 
+// CreatePodcastItems inserts new episodes in a single transaction. SQLite syncs
+// to disk on every commit, so inserting a big back catalogue one row per
+// transaction took minutes and held the database busy the whole time.
+func CreatePodcastItems(items []PodcastItem) error {
+	var firstErr error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for i := range items {
+			if err := tx.Omit("Podcast").Create(&items[i]).Error; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return firstErr
+}
+
 func UpdatePodcast(podcast *Podcast) error {
 	tx := DB.Save(&podcast)
 	return tx.Error
@@ -314,16 +424,61 @@ func UpdatePodcastItem(podcastItem *PodcastItem) error {
 }
 func UpdateSettings(setting *Setting) error {
 	tx := DB.Save(&setting)
+	if tx.Error == nil {
+		cacheSetting(setting)
+	} else {
+		invalidateSettingCache()
+	}
 	return tx.Error
 }
+
+// The settings row used to be read from the database on every single HTTP
+// request (including every static file and every audio range request) and
+// again inside most background tasks. It's now cached in memory and refreshed
+// whenever it is saved.
+var (
+	settingCacheMu sync.RWMutex
+	settingCache   *Setting
+)
+
+func cacheSetting(setting *Setting) {
+	c := *setting
+	settingCacheMu.Lock()
+	settingCache = &c
+	settingCacheMu.Unlock()
+}
+
+func invalidateSettingCache() {
+	settingCacheMu.Lock()
+	settingCache = nil
+	settingCacheMu.Unlock()
+}
+
+// GetOrCreateSetting returns a copy of the settings, so callers may modify it freely.
 func GetOrCreateSetting() *Setting {
+	settingCacheMu.RLock()
+	cached := settingCache
+	settingCacheMu.RUnlock()
+	if cached != nil {
+		c := *cached
+		return &c
+	}
+
 	var setting Setting
 	result := DB.First(&setting)
 	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		DB.Save(&Setting{})
-		DB.First(&setting)
+		result = DB.First(&setting)
+	}
+	if result.Error == nil {
+		cacheSetting(&setting)
 	}
 	return &setting
+}
+
+// SnapshotTo writes a consistent copy of the database to path.
+func SnapshotTo(path string) error {
+	return DB.Exec("VACUUM INTO ?", path).Error
 }
 
 func GetLock(name string) *JobLock {

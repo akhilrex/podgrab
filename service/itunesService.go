@@ -49,7 +49,9 @@ func (service PodcastIndexService) Query(q string) []*model.CommonSearchResultMo
 	var toReturn []*model.CommonSearchResultModel
 	podcasts, err := c.Search(q)
 	if err != nil {
-		log.Fatal(err.Error())
+		// This was log.Fatal, which exits the whole process whenever a
+		// PodcastIndex search fails (network blip, API error, rate limit).
+		log.Println("PodcastIndex search failed: " + err.Error())
 		return toReturn
 	}
 

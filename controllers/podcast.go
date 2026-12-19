@@ -193,7 +193,9 @@ func DownloadAllEpisodesByPodcastId(c *gin.Context) {
 
 		err := service.SetAllEpisodesToDownload(searchByIdQuery.Id)
 		fmt.Println(err)
-		go service.RefreshEpisodes()
+		// SetAllEpisodesToDownload already refreshed this podcast's feed, so
+		// just start the download queue instead of refreshing every podcast.
+		service.DownloadMissingEpisodesAsync()
 		c.JSON(200, gin.H{})
 	} else {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
@@ -262,7 +264,9 @@ func GetPodcastImageById(c *gin.Context) {
 
 		var podcast db.Podcast
 
-		err := db.GetPodcastById(searchByIdQuery.Id, &podcast)
+		// Called once for every podcast card on the home page; it used to load
+		// every episode of the podcast just to read the image URL.
+		err := db.GetPodcastMetaById(searchByIdQuery.Id, &podcast)
 		if err == nil {
 			localPath := service.GetPodcastLocalImagePath(podcast.Image, podcast.Title)
 			if _, err = os.Stat(localPath); os.IsNotExist(err) {
@@ -381,7 +385,8 @@ func DownloadPodcastItem(c *gin.Context) {
 	var searchByIdQuery SearchByIdQuery
 
 	if c.ShouldBindUri(&searchByIdQuery) == nil {
-		go service.DownloadSingleEpisode(searchByIdQuery.Id)
+		id := searchByIdQuery.Id
+		service.GoSafe("DownloadSingleEpisode", func() { service.DownloadSingleEpisode(id) })
 		c.JSON(200, gin.H{})
 	} else {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
@@ -392,7 +397,8 @@ func DeletePodcastItem(c *gin.Context) {
 
 	if c.ShouldBindUri(&searchByIdQuery) == nil {
 
-		go service.DeleteEpisodeFile(searchByIdQuery.Id)
+		id := searchByIdQuery.Id
+		service.GoSafe("DeleteEpisodeFile", func() { service.DeleteEpisodeFile(id) })
 		c.JSON(200, gin.H{})
 	} else {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
@@ -405,7 +411,7 @@ func AddPodcast(c *gin.Context) {
 	if err == nil {
 		pod, err := service.AddPodcast(addPodcastData.Url)
 		if err == nil {
-			go service.RefreshEpisodes()
+			service.RefreshEpisodesAsync()
 			c.JSON(200, pod)
 		} else {
 			if v, ok := err.(*model.PodcastAlreadyExistsError); ok {
@@ -510,20 +516,16 @@ func GetRssForPodcastById(c *gin.Context) {
 	var searchByIdQuery SearchByIdQuery
 	if c.ShouldBindUri(&searchByIdQuery) == nil {
 		var podcast db.Podcast
-		err := db.GetPodcastById(searchByIdQuery.Id, &podcast)
+		if err := db.GetPodcastMetaById(searchByIdQuery.Id, &podcast); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+			return
+		}
+		items, err := db.GetRssItemsByPodcastIds([]string{searchByIdQuery.Id})
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+			return
 		}
-		var podIds []string
-		podIds = append(podIds, searchByIdQuery.Id)
-		items := *service.GetAllPodcastItemsByPodcastIds(podIds)
-
-		description := podcast.Summary
-		title := podcast.Title
-
-		if err == nil {
-			c.XML(200, createRss(items, title, description, podcast.Image, c))
-		}
+		c.XML(200, createRss(*items, podcast.Title, podcast.Summary, podcast.Image, c))
 	} else {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 	}
@@ -532,18 +534,24 @@ func GetRssForTagById(c *gin.Context) {
 	var searchByIdQuery SearchByIdQuery
 	if c.ShouldBindUri(&searchByIdQuery) == nil {
 		tag, err := db.GetTagById(searchByIdQuery.Id)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+			return
+		}
 		var podIds []string
 		for _, pod := range tag.Podcasts {
 			podIds = append(podIds, pod.ID)
 		}
-		items := *service.GetAllPodcastItemsByPodcastIds(podIds)
+		items, err := db.GetRssItemsByPodcastIds(podIds)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+			return
+		}
 
 		description := fmt.Sprintf("Playing episodes with tag : %s", tag.Label)
 		title := fmt.Sprintf(" %s | Podgrab", tag.Label)
 
-		if err == nil {
-			c.XML(200, createRss(items, title, description, "", c))
-		}
+		c.XML(200, createRss(*items, title, description, "", c))
 	} else {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 	}
@@ -554,6 +562,7 @@ func GetRss(c *gin.Context) {
 	if err := db.GetAllPodcastItems(&items); err != nil {
 		fmt.Println(err.Error())
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+		return
 	}
 
 	title := "Podgrab"

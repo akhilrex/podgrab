@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"path"
 	"strconv"
@@ -26,10 +28,11 @@ func main() {
 	} else {
 		db.Migrate()
 	}
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.Logger())
+	r.Use(gin.Recovery())
 
 	r.Use(setupSettings())
-	r.Use(gin.Recovery())
 	r.Use(location.Default())
 
 	funcMap := template.FuncMap{
@@ -42,8 +45,7 @@ func main() {
 			return result
 		},
 		"removeStartingSlash": func(raw string) string {
-			fmt.Println(raw)
-			if string(raw[0]) == "/" {
+			if len(raw) > 0 && raw[0] == '/' {
 				return raw
 			}
 			return "/" + raw
@@ -202,9 +204,47 @@ func main() {
 
 	go assetEnv()
 	go intiCron()
+	startProfiler()
 
-	r.Run() // listen and serve on 0.0.0.0:8080 (for windows "localhost:8080")
+	addr := ":8080"
+	if port := os.Getenv("PORT"); port != "" {
+		addr = ":" + port
+	}
+	// Same address as gin's r.Run(), but with header/idle timeouts so slow or
+	// abandoned connections get closed. There is deliberately no write timeout:
+	// audio streaming and websockets need long-lived responses.
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: 20 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	log.Println("Listening on " + addr)
+	if err := server.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
 
+}
+
+// startProfiler serves Go's profiler when PPROF_ADDR is set, e.g.
+// PPROF_ADDR=127.0.0.1:6060. Then
+//
+//	curl http://127.0.0.1:6060/debug/pprof/goroutine?debug=1
+//
+// lists every running goroutine, which shows straight away if something is
+// piling up. Off by default; keep it bound to 127.0.0.1.
+func startProfiler() {
+	addr := os.Getenv("PPROF_ADDR")
+	if addr == "" {
+		return
+	}
+	go func() {
+		log.Println("pprof listening on " + addr)
+		// The pprof handlers register themselves on http.DefaultServeMux.
+		if err := http.ListenAndServe(addr, http.DefaultServeMux); err != nil {
+			log.Println("pprof server stopped: " + err.Error())
+		}
+	}()
 }
 func setupSettings() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -223,14 +263,23 @@ func intiCron() {
 		checkFrequency = 30
 		log.Print(err)
 	}
+	if checkFrequency < 1 {
+		checkFrequency = 30
+	}
 	service.UnlockMissedJobs()
+	// gocron starts each run in a new goroutine without waiting for the last
+	// one to finish. Guard/GuardErr skip a run while the previous run of the
+	// same job is still going, and log panics instead of crashing.
 	//gocron.Every(uint64(checkFrequency)).Minutes().Do(service.DownloadMissingEpisodes)
-	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.RefreshEpisodes)
-	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.CheckMissingFiles)
-	gocron.Every(uint64(checkFrequency) * 2).Minutes().Do(service.UnlockMissedJobs)
-	gocron.Every(uint64(checkFrequency) * 3).Minutes().Do(service.UpdateAllFileSizes)
-	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.DownloadMissingImages)
-	gocron.Every(2).Days().Do(service.CreateBackup)
+	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.GuardErr("RefreshEpisodes", service.RefreshEpisodes))
+	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.GuardErr("CheckMissingFiles", service.CheckMissingFiles))
+	gocron.Every(uint64(checkFrequency) * 2).Minutes().Do(service.Guard("UnlockMissedJobs", service.UnlockMissedJobs))
+	gocron.Every(uint64(checkFrequency) * 3).Minutes().Do(service.Guard("UpdateAllFileSizes", service.UpdateAllFileSizes))
+	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.GuardErr("DownloadMissingImages", service.DownloadMissingImages))
+	gocron.Every(2).Days().Do(service.GuardErr("CreateBackup", func() error {
+		_, err := service.CreateBackup()
+		return err
+	}))
 	<-gocron.Start()
 }
 

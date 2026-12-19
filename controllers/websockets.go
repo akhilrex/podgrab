@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -19,10 +21,29 @@ var wsupgrader = websocket.Upgrader{
 	WriteBufferSize: 1024,
 }
 
-var activePlayers = make(map[*websocket.Conn]string)
-var allConnections = make(map[*websocket.Conn]string)
+const (
+	// Time allowed to write a message to a client.
+	wsWriteWait = 10 * time.Second
+	// A client that hasn't answered a ping within this time is dropped.
+	wsPongWait = 70 * time.Second
+	// How often clients are pinged. Must be shorter than wsPongWait.
+	wsPingPeriod = 30 * time.Second
+	// Largest message accepted from a client.
+	wsMaxMessageSize = 64 * 1024
+)
 
-var broadcast = make(chan Message) // broadcast channel
+// Every page of the UI opens a websocket. Before, these maps were read and
+// written from every connection's goroutine and from the broadcast goroutine
+// with no lock (Go aborts the whole process on concurrent map writes), and a
+// connection that went away without closing cleanly (a phone going to sleep, a
+// laptop lid closing) was never detected, so its goroutine stayed forever.
+var (
+	wsMu           sync.Mutex
+	activePlayers  = make(map[*websocket.Conn]string)
+	allConnections = make(map[*websocket.Conn]string)
+)
+
+var broadcast = make(chan Message, 64) // broadcast channel
 
 type Message struct {
 	Identifier  string          `json:"identifier"`
@@ -34,116 +55,162 @@ type Message struct {
 func Wshandler(w http.ResponseWriter, r *http.Request) {
 	conn, err := wsupgrader.Upgrade(w, r, nil)
 	if err != nil {
-		fmt.Println("Failed to set websocket upgrade: %+v", err)
+		fmt.Printf("Failed to set websocket upgrade: %+v\n", err)
 		return
 	}
 	defer conn.Close()
+
+	conn.SetReadLimit(wsMaxMessageSize)
+	conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		return nil
+	})
+
+	// Browsers answer pings automatically. WriteControl may be called
+	// concurrently with the other write methods, so this is safe alongside
+	// the broadcast goroutine.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(wsPingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait)); err != nil {
+					conn.Close()
+					return
+				}
+			}
+		}
+	}()
+
 	for {
 		var mess Message
 		err := conn.ReadJSON(&mess)
 		if err != nil {
-			//	fmt.Println("Socket Error")
-			//fmt.Println(err.Error())
-			isPlayer := activePlayers[conn] != ""
+			wsMu.Lock()
+			playerId, isPlayer := activePlayers[conn]
+			delete(activePlayers, conn)
+			delete(allConnections, conn)
+			wsMu.Unlock()
 			if isPlayer {
-				delete(activePlayers, conn)
 				broadcast <- Message{
 					MessageType: "PlayerRemoved",
-					Identifier:  mess.Identifier,
+					Identifier:  playerId,
 				}
 			}
-			delete(allConnections, conn)
 			break
 		}
+		// Any message from the client also shows it is still there.
+		conn.SetReadDeadline(time.Now().Add(wsPongWait))
 		mess.Connection = conn
+		wsMu.Lock()
 		allConnections[conn] = mess.Identifier
+		wsMu.Unlock()
 		broadcast <- mess
-		//	conn.WriteJSON(mess)
 	}
+}
+
+// Only HandleWebsocketMessages calls this, so there is never more than one
+// writer per connection (gorilla/websocket requires that).
+func wsSend(conn *websocket.Conn, msg Message) {
+	conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+	if err := conn.WriteJSON(msg); err != nil {
+		// Closing makes the connection's read loop fail and clean up.
+		conn.Close()
+	}
+}
+
+func snapshotConnections() []*websocket.Conn {
+	wsMu.Lock()
+	defer wsMu.Unlock()
+	conns := make([]*websocket.Conn, 0, len(allConnections))
+	for connection := range allConnections {
+		conns = append(conns, connection)
+	}
+	return conns
+}
+
+func findPlayer(identifier string) *websocket.Conn {
+	wsMu.Lock()
+	defer wsMu.Unlock()
+	for connection, id := range activePlayers {
+		if identifier == id {
+			return connection
+		}
+	}
+	return nil
 }
 
 func HandleWebsocketMessages() {
 	for {
 		// Grab the next message from the broadcast channel
 		msg := <-broadcast
-		//fmt.Println(msg)
+		handleWebsocketMessage(msg)
+	}
+}
 
-		switch msg.MessageType {
-		case "RegisterPlayer":
-			activePlayers[msg.Connection] = msg.Identifier
-			for connection, _ := range allConnections {
-				connection.WriteJSON(Message{
-					Identifier:  msg.Identifier,
-					MessageType: "PlayerExists",
-				})
-			}
-			fmt.Println("Player Registered")
-		case "PlayerRemoved":
-			for connection, _ := range allConnections {
-				connection.WriteJSON(Message{
-					Identifier:  msg.Identifier,
-					MessageType: "NoPlayer",
-				})
-			}
-			fmt.Println("Player Registered")
-		case "Enqueue":
-			var payload EnqueuePayload
-			fmt.Println(msg.Payload)
-			err := json.Unmarshal([]byte(msg.Payload), &payload)
-			if err == nil {
-				items := getItemsToPlay(payload.ItemIds, payload.PodcastId, payload.TagIds)
-				var player *websocket.Conn
-				for connection, id := range activePlayers {
-
-					if msg.Identifier == id {
-						player = connection
-						break
-					}
-				}
-				if player != nil {
-					payloadStr, err := json.Marshal(items)
-					if err == nil {
-						player.WriteJSON(Message{
-							Identifier:  msg.Identifier,
-							MessageType: "Enqueue",
-							Payload:     string(payloadStr),
-						})
-					}
-				}
-			} else {
-				fmt.Println(err.Error())
-			}
-		case "Register":
-			var player *websocket.Conn
-			for connection, id := range activePlayers {
-
-				if msg.Identifier == id {
-					player = connection
-					break
-				}
-			}
-
-			if player == nil {
-				fmt.Println("Player Not Exists")
-				msg.Connection.WriteJSON(Message{
-					Identifier:  msg.Identifier,
-					MessageType: "NoPlayer",
-				})
-			} else {
-				msg.Connection.WriteJSON(Message{
-					Identifier:  msg.Identifier,
-					MessageType: "PlayerExists",
-				})
-			}
+func handleWebsocketMessage(msg Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println("Recovered in websocket handler:", r)
 		}
-		// Send it out to every client that is currently connected
-		// for client := range clients {
-		// 	err := client.WriteJSON(msg)
-		// 	if err != nil {
-		// 		log.Printf("error: %v", err)
-		// 		client.Close()
-		// 		delete(clients, client)
-		// 	}
-		// }
+	}()
+
+	switch msg.MessageType {
+	case "RegisterPlayer":
+		wsMu.Lock()
+		activePlayers[msg.Connection] = msg.Identifier
+		wsMu.Unlock()
+		for _, connection := range snapshotConnections() {
+			wsSend(connection, Message{
+				Identifier:  msg.Identifier,
+				MessageType: "PlayerExists",
+			})
+		}
+		fmt.Println("Player Registered")
+	case "PlayerRemoved":
+		for _, connection := range snapshotConnections() {
+			wsSend(connection, Message{
+				Identifier:  msg.Identifier,
+				MessageType: "NoPlayer",
+			})
+		}
+		fmt.Println("Player Removed")
+	case "Enqueue":
+		var payload EnqueuePayload
+		err := json.Unmarshal([]byte(msg.Payload), &payload)
+		if err == nil {
+			player := findPlayer(msg.Identifier)
+			if player != nil {
+				items := getItemsToPlay(payload.ItemIds, payload.PodcastId, payload.TagIds)
+				payloadStr, err := json.Marshal(items)
+				if err == nil {
+					wsSend(player, Message{
+						Identifier:  msg.Identifier,
+						MessageType: "Enqueue",
+						Payload:     string(payloadStr),
+					})
+				}
+			}
+		} else {
+			fmt.Println(err.Error())
+		}
+	case "Register":
+		if findPlayer(msg.Identifier) == nil {
+			wsSend(msg.Connection, Message{
+				Identifier:  msg.Identifier,
+				MessageType: "NoPlayer",
+			})
+		} else {
+			wsSend(msg.Connection, Message{
+				Identifier:  msg.Identifier,
+				MessageType: "PlayerExists",
+			})
+		}
 	}
 }

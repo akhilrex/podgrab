@@ -4,7 +4,7 @@ import (
 	"time"
 )
 
-//Podcast is
+// Podcast is
 type Podcast struct {
 	Base
 	Title string
@@ -34,10 +34,13 @@ type Podcast struct {
 	IsPaused bool `gorm:"default:false"`
 }
 
-//PodcastItem is
+// PodcastItem is
 type PodcastItem struct {
 	Base
-	PodcastID string
+	// Indexes: podcast_items had none, so every lookup scanned the whole table
+	// (including every episode's summary text). idx_podcast_items_stats also
+	// covers the per-podcast counts computed on each home page load.
+	PodcastID string `gorm:"index:idx_podcast_items_stats,priority:1;index:idx_podcast_items_podcast_guid,priority:1"`
 	Podcast   Podcast
 	Title     string
 	Summary   string `gorm:"type:text"`
@@ -46,16 +49,16 @@ type PodcastItem struct {
 
 	Duration int
 
-	PubDate time.Time
+	PubDate time.Time `gorm:"index"`
 
 	FileURL string
 
-	GUID  string
+	GUID  string `gorm:"index:idx_podcast_items_podcast_guid,priority:2"`
 	Image string
 
 	DownloadDate   time.Time
 	DownloadPath   string
-	DownloadStatus DownloadStatus `gorm:"default:0"`
+	DownloadStatus DownloadStatus `gorm:"default:0;index;index:idx_podcast_items_stats,priority:2"`
 
 	IsPlayed bool `gorm:"default:false"`
 
@@ -63,7 +66,7 @@ type PodcastItem struct {
 
 	LocalImage string
 
-	FileSize int64
+	FileSize int64 `gorm:"index:idx_podcast_items_stats,priority:3"`
 }
 
 type DownloadStatus int

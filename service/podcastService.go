@@ -1,11 +1,12 @@
 package service
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -35,7 +36,7 @@ func ParseOpml(content string) (model.OpmlModel, error) {
 	return response, err
 }
 
-//FetchURL is
+// FetchURL is
 func FetchURL(url string) (model.PodcastData, []byte, error) {
 	body, err := makeQuery(url)
 	if err != nil {
@@ -114,29 +115,38 @@ func AddOpml(content string) error {
 		fmt.Println(err.Error())
 		return errors.New("Invalid file format")
 	}
-	var wg sync.WaitGroup
+
+	var urls []string
 	for _, outline := range model.Body.Outline {
 		if outline.XmlUrl != "" {
-			wg.Add(1)
-			go func(url string) {
-				defer wg.Done()
-				AddPodcast(url)
-
-			}(outline.XmlUrl)
+			urls = append(urls, outline.XmlUrl)
 		}
-
 		for _, innerOutline := range outline.Outline {
 			if innerOutline.XmlUrl != "" {
-				wg.Add(1)
-				go func(url string) {
-					defer wg.Done()
-					AddPodcast(url)
-				}(innerOutline.XmlUrl)
+				urls = append(urls, innerOutline.XmlUrl)
 			}
 		}
 	}
+
+	// Fetch a few feeds at a time instead of all of them at once.
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, url := range urls {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(url string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					Logger.Errorw("Panic while adding podcast from OPML", "url", url, "panic", fmt.Sprint(r))
+				}
+			}()
+			AddPodcast(url)
+		}(url)
+	}
 	wg.Wait()
-	go RefreshEpisodes()
+	RefreshEpisodesAsync()
 	return nil
 
 }
@@ -231,9 +241,11 @@ func AddPodcast(url string) (db.Podcast, error) {
 		}
 
 		err = db.CreatePodcast(&podcast)
-		go DownloadPodcastCoverImage(podcast.Image, podcast.Title)
+		image, title := podcast.Image, podcast.Title
+		GoSafe("DownloadPodcastCoverImage", func() { DownloadPodcastCoverImage(image, title) })
 		if setting.GenerateNFOFile {
-			go CreateNfoFile(&podcast)
+			nfoPodcast := podcast
+			GoSafe("CreateNfoFile", func() { CreateNfoFile(&nfoPodcast) })
 		}
 		return podcast, err
 	}
@@ -254,25 +266,25 @@ func AddPodcastItems(podcast *db.Podcast, newPodcast bool) error {
 	// if len(data.Channel.Item) < limit {
 	// 	limit = len(data.Channel.Item)
 	// }
-	var allGuids []string
-	for i := 0; i < len(data.Channel.Item); i++ {
-		obj := data.Channel.Item[i]
-		allGuids = append(allGuids, obj.Guid.Text)
+	// Only the GUIDs are needed to tell which episodes are new; the old code
+	// loaded every matching episode with its parent podcast attached.
+	existingGuids, err := db.GetPodcastItemGUIDsByPodcastId(podcast.ID)
+	if err != nil {
+		return err
 	}
-
-	existingItems, err := db.GetPodcastItemsByPodcastIdAndGUIDs(podcast.ID, allGuids)
-	keyMap := make(map[string]int)
-
-	for _, item := range *existingItems {
-		keyMap[item.GUID] = 1
+	keyMap := make(map[string]struct{}, len(existingGuids))
+	for _, guid := range existingGuids {
+		keyMap[guid] = struct{}{}
 	}
 	var latestDate = time.Time{}
-	var itemsAdded = make(map[string]string)
+	var toCreate []db.PodcastItem
 	for i := 0; i < len(data.Channel.Item); i++ {
 		obj := data.Channel.Item[i]
 		var podcastItem db.PodcastItem
 		_, keyExists := keyMap[obj.Guid.Text]
 		if !keyExists {
+			// Remember it so a feed that repeats a GUID doesn't create duplicates.
+			keyMap[obj.Guid.Text] = struct{}{}
 			duration, _ := strconv.Atoi(obj.Duration)
 			toParse := strings.TrimSpace(obj.PubDate)
 
@@ -344,15 +356,18 @@ func AddPodcastItems(podcast *db.Podcast, newPodcast bool) error {
 				Image:          obj.Image.Href,
 				DownloadStatus: downloadStatus,
 			}
-			db.CreatePodcastItem(&podcastItem)
-			itemsAdded[podcastItem.ID] = podcastItem.FileURL
+			toCreate = append(toCreate, podcastItem)
+		}
+	}
+	if len(toCreate) > 0 {
+		if err := db.CreatePodcastItems(toCreate); err != nil {
+			Logger.Errorw("Error saving new episodes", "podcast", podcast.Title, "error", err.Error())
 		}
 	}
 	if (latestDate != time.Time{}) {
 		db.UpdateLastEpisodeDateForPodcast(podcast.ID, latestDate)
 	}
-	//go updateSizeFromUrl(itemsAdded)
-	return err
+	return nil
 }
 
 func updateSizeFromUrl(itemUrlMap map[string]string) {
@@ -374,11 +389,18 @@ func UpdateAllFileSizes() {
 		return
 	}
 	for _, item := range *items {
-		var size int64 = 1
+		var size int64
+		var err error
 		if item.DownloadStatus == db.Downloaded {
-			size, _ = GetFileSize(item.DownloadPath)
+			size, err = GetFileSize(item.DownloadPath)
 		} else {
-			size, _ = GetFileSizeFromUrl(item.FileURL)
+			size, err = GetFileSizeFromUrl(item.FileURL)
+		}
+		if err != nil || size <= 0 {
+			// Store 1 ("unknown") rather than 0. With 0 the episode matched
+			// file_size<=0 again, so every episode whose host doesn't answer
+			// HEAD with a Content-Length was re-requested on every run, forever.
+			size = 1
 		}
 		db.UpdatePodcastItemFileSize(item.ID, size)
 	}
@@ -486,7 +508,7 @@ func SetPodcastItemPlayedStatus(id string, isPlayed bool) error {
 }
 func SetAllEpisodesToDownload(podcastId string) error {
 	var podcast db.Podcast
-	err := db.GetPodcastById(podcastId, &podcast)
+	err := db.GetPodcastMetaById(podcastId, &podcast)
 	if err != nil {
 		return err
 	}
@@ -512,39 +534,64 @@ func GetPodcastPrefix(item *db.PodcastItem, setting *db.Setting) string {
 	}
 	return prefix
 }
+
+var downloadRunner singleRunner
+
+// DownloadMissingEpisodesAsync starts the download queue in the background.
+func DownloadMissingEpisodesAsync() {
+	GoSafe("DownloadMissingEpisodes", func() { DownloadMissingEpisodes() })
+}
+
+// DownloadMissingEpisodes downloads every queued episode. Only one run happens
+// at a time (the old database lock expired after two hours, after which a
+// second run started alongside a slow first one).
 func DownloadMissingEpisodes() error {
-	const JOB_NAME = "DownloadMissingEpisodes"
-	lock := db.GetLock(JOB_NAME)
-	if lock.IsLocked() {
-		fmt.Println(JOB_NAME + " is locked")
-		return nil
-	}
-	db.Lock(JOB_NAME, 120)
+	return downloadRunner.Run("DownloadMissingEpisodes", downloadMissingEpisodes)
+}
+
+func downloadMissingEpisodes() error {
 	setting := db.GetOrCreateSetting()
 
 	data, err := db.GetAllPodcastItemsToBeDownloaded()
-
-	fmt.Println("Processing episodes: ", strconv.Itoa(len(*data)))
 	if err != nil {
 		return err
 	}
-	var wg sync.WaitGroup
-	for index, item := range *data {
-		wg.Add(1)
-		go func(item db.PodcastItem, setting db.Setting) {
-			defer wg.Done()
-			url, _ := Download(item.FileURL, item.Title, item.Podcast.Title, GetPodcastPrefix(&item, &setting))
-			SetPodcastItemAsDownloaded(item.ID, url)
-		}(item, *setting)
+	fmt.Println("Processing episodes: ", strconv.Itoa(len(*data)))
 
-		if index%setting.MaxDownloadConcurrency == 0 {
-			wg.Wait()
-		}
+	concurrency := setting.MaxDownloadConcurrency
+	if concurrency < 1 {
+		// 0 used to panic with "integer divide by zero" and crash the app.
+		concurrency = 1
+	}
+
+	// A real worker limit. The old loop waited only when index%concurrency
+	// was 0, and treated a failed download as finished.
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, item := range *data {
+		item := item
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					Logger.Errorw("Panic while downloading episode", "episode", item.Title, "panic", fmt.Sprint(r))
+				}
+			}()
+			url, err := Download(item.FileURL, item.Title, item.Podcast.Title, GetPodcastPrefix(&item, setting))
+			if err != nil {
+				// Leave it queued; it will be retried on the next run.
+				return
+			}
+			SetPodcastItemAsDownloaded(item.ID, url)
+		}()
 	}
 	wg.Wait()
-	db.Unlock(JOB_NAME)
 	return nil
 }
+
 func CheckMissingFiles() error {
 	data, err := db.GetAllPodcastItemsAlreadyDownloaded()
 	setting := db.GetOrCreateSetting()
@@ -614,7 +661,30 @@ func DownloadSingleEpisode(podcastItemId string) error {
 	return err
 }
 
+var refreshRunner singleRunner
+
+// RefreshEpisodesAsync starts a refresh in the background.
+func RefreshEpisodesAsync() {
+	GoSafe("RefreshEpisodes", func() { RefreshEpisodes() })
+}
+
+// RefreshEpisodes fetches every feed and stores new episodes. Only one refresh
+// runs at a time. Before, every added podcast, "download all" click and timer
+// tick started another full refresh in parallel with any that were still
+// running; they piled up, and two refreshes of the same new podcast could insert
+// its episodes twice. A request that arrives while a refresh is running now
+// queues one more pass, so a newly added podcast is still picked up.
 func RefreshEpisodes() error {
+	return refreshRunner.Run("RefreshEpisodes", func() error {
+		if err := refreshAllPodcasts(); err != nil {
+			return err
+		}
+		DownloadMissingEpisodesAsync()
+		return nil
+	})
+}
+
+func refreshAllPodcasts() error {
 	var data []db.Podcast
 	err := db.GetAllPodcasts(&data, "")
 
@@ -622,24 +692,23 @@ func RefreshEpisodes() error {
 		return err
 	}
 	for _, item := range data {
+		item := item
 		isNewPodcast := item.LastEpisode == nil
 		if isNewPodcast {
 			fmt.Println(item.Title)
 			db.ForceSetLastEpisodeDate(item.ID)
 		}
-		AddPodcastItems(&item, isNewPodcast)
+		if err := AddPodcastItems(&item, isNewPodcast); err != nil {
+			Logger.Errorw("Error refreshing podcast", "podcast", item.Title, "url", item.URL, "error", err.Error())
+		}
 	}
-	//	setting := db.GetOrCreateSetting()
-
-	go DownloadMissingEpisodes()
-
 	return nil
 }
 
 func DeletePodcastEpisodes(id string) error {
 	var podcast db.Podcast
 
-	err := db.GetPodcastById(id, &podcast)
+	err := db.GetPodcastMetaById(id, &podcast)
 	if err != nil {
 		return err
 	}
@@ -663,7 +732,7 @@ func DeletePodcastEpisodes(id string) error {
 func DeletePodcast(id string, deleteFiles bool) error {
 	var podcast db.Podcast
 
-	err := db.GetPodcastById(id, &podcast)
+	err := db.GetPodcastMetaById(id, &podcast)
 	if err != nil {
 		return err
 	}
@@ -708,26 +777,37 @@ func DeleteTag(id string) error {
 }
 
 func makeQuery(url string) ([]byte, error) {
-	//link := "https://www.goodreads.com/search/index.xml?q=Good%27s+Omens&key=" + "jCmNlIXjz29GoB8wYsrd0w"
-	//link := "https://www.goodreads.com/search/index.xml?key=jCmNlIXjz29GoB8wYsrd0w&q=Ender%27s+Game"
 	fmt.Println(url)
-	req, err := http.NewRequest("GET", url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), feedTimeout)
+	defer cancel()
+	req, err := newRequest(ctx, "GET", url)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := feedClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 
 	defer resp.Body.Close()
 	fmt.Println("Response status:", resp.Status)
-	body, err := ioutil.ReadAll(resp.Body)
+	if err := checkStatus(resp, url); err != nil {
+		return nil, err
+	}
+
+	body, err := ioutil.ReadAll(io.LimitReader(resp.Body, maxFeedSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxFeedSize {
+		return nil, fmt.Errorf("response from %s is larger than %d MB", url, maxFeedSize>>20)
+	}
 
 	return body, nil
 
 }
+
 func GetSearchFromGpodder(pod model.GPodcast) *model.CommonSearchResultModel {
 	p := new(model.CommonSearchResultModel)
 	p.URL = pod.URL
@@ -766,6 +846,10 @@ func UpdateSettings(downloadOnAdd bool, initialDownloadCount int, autoDownload b
 	appendDateToFileName bool, appendEpisodeNumberToFileName bool, darkMode bool, downloadEpisodeImages bool,
 	generateNFOFile bool, dontDownloadDeletedFromDisk bool, baseUrl string, maxDownloadConcurrency int, userAgent string) error {
 	setting := db.GetOrCreateSetting()
+
+	if maxDownloadConcurrency < 1 {
+		maxDownloadConcurrency = 1
+	}
 
 	setting.AutoDownload = autoDownload
 	setting.DownloadOnAdd = downloadOnAdd
@@ -808,7 +892,7 @@ func AddTag(label, description string) (db.Tag, error) {
 
 func TogglePodcastPause(id string, isPaused bool) error {
 	var podcast db.Podcast
-	err := db.GetPodcastById(id, &podcast)
+	err := db.GetPodcastMetaById(id, &podcast)
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package service
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/akhilrex/podgrab/db"
@@ -26,18 +28,6 @@ func Download(link string, episodeTitle string, podcastName string, prefix strin
 	if link == "" {
 		return "", errors.New("Download path empty")
 	}
-	client := httpClient()
-
-	req, err := getRequest(link)
-	if err != nil {
-		Logger.Errorw("Error creating request: "+link, err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		Logger.Errorw("Error getting response: "+link, err)
-		return "", err
-	}
 
 	fileName := getFileName(link, episodeTitle, ".mp3")
 	if prefix != "" {
@@ -46,27 +36,20 @@ func Download(link string, episodeTitle string, podcastName string, prefix strin
 	folder := createDataFolderIfNotExists(podcastName)
 	finalPath := path.Join(folder, fileName)
 
-	if _, err := os.Stat(finalPath); !os.IsNotExist(err) {
+	// Check for an existing file before opening a connection. The old code made
+	// the request first and then returned here without closing the response,
+	// leaking a connection (and the episode stream) every time.
+	if FileExists(finalPath) {
 		changeOwnership(finalPath)
 		return finalPath, nil
 	}
 
-	file, err := os.Create(finalPath)
-	if err != nil {
-		Logger.Errorw("Error creating file"+link, err)
+	if err := downloadToFile(downloadClient, link, finalPath, downloadStallTimeout); err != nil {
+		Logger.Errorw("Error downloading episode", "url", link, "error", err.Error())
 		return "", err
-	}
-	defer resp.Body.Close()
-	_, erra := io.Copy(file, resp.Body)
-	//fmt.Println(size)
-	defer file.Close()
-	if erra != nil {
-		Logger.Errorw("Error saving file"+link, err)
-		return "", erra
 	}
 	changeOwnership(finalPath)
 	return finalPath, nil
-
 }
 
 func GetPodcastLocalImagePath(link string, podcastName string) string {
@@ -107,95 +90,40 @@ func DownloadPodcastCoverImage(link string, podcastName string) (string, error) 
 	if link == "" {
 		return "", errors.New("Download path empty")
 	}
-	client := httpClient()
-	req, err := getRequest(link)
-	if err != nil {
-		Logger.Errorw("Error creating request: "+link, err)
-		return "", err
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		Logger.Errorw("Error getting response: "+link, err)
-		return "", err
-	}
-
 	fileName := getFileName(link, "folder", ".jpg")
 	folder := createDataFolderIfNotExists(podcastName)
-
 	finalPath := path.Join(folder, fileName)
-	if _, err := os.Stat(finalPath); !os.IsNotExist(err) {
-		changeOwnership(finalPath)
-		return finalPath, nil
-	}
-
-	file, err := os.Create(finalPath)
-	if err != nil {
-		Logger.Errorw("Error creating file"+link, err)
-		return "", err
-	}
-	defer resp.Body.Close()
-	_, erra := io.Copy(file, resp.Body)
-	//fmt.Println(size)
-	defer file.Close()
-	if erra != nil {
-		Logger.Errorw("Error saving file"+link, err)
-		return "", erra
-	}
-	changeOwnership(finalPath)
-	return finalPath, nil
+	return downloadImageTo(link, finalPath)
 }
 
 func DownloadImage(link string, episodeId string, podcastName string) (string, error) {
 	if link == "" {
 		return "", errors.New("Download path empty")
 	}
-	client := httpClient()
-	req, err := getRequest(link)
-	if err != nil {
-		Logger.Errorw("Error creating request: "+link, err)
-		return "", err
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		Logger.Errorw("Error getting response: "+link, err)
-		return "", err
-	}
-
 	fileName := getFileName(link, episodeId, ".jpg")
 	folder := createDataFolderIfNotExists(podcastName)
 	imageFolder := createFolder("images", folder)
 	finalPath := path.Join(imageFolder, fileName)
+	return downloadImageTo(link, finalPath)
+}
 
-	if _, err := os.Stat(finalPath); !os.IsNotExist(err) {
+func downloadImageTo(link, finalPath string) (string, error) {
+	if FileExists(finalPath) {
 		changeOwnership(finalPath)
 		return finalPath, nil
 	}
-
-	file, err := os.Create(finalPath)
-	if err != nil {
-		Logger.Errorw("Error creating file"+link, err)
+	if err := downloadToFile(imageClient, link, finalPath, 0); err != nil {
+		Logger.Errorw("Error downloading image", "url", link, "error", err.Error())
 		return "", err
-	}
-	defer resp.Body.Close()
-	_, erra := io.Copy(file, resp.Body)
-	//fmt.Println(size)
-	defer file.Close()
-	if erra != nil {
-		Logger.Errorw("Error saving file"+link, err)
-		return "", erra
 	}
 	changeOwnership(finalPath)
 	return finalPath, nil
-
 }
+
 func changeOwnership(path string) {
 	uid, err1 := strconv.Atoi(os.Getenv("PUID"))
 	gid, err2 := strconv.Atoi(os.Getenv("PGID"))
-	fmt.Println(path)
 	if err1 == nil && err2 == nil {
-		fmt.Println(path + " : Attempting change")
 		os.Chown(path, uid, gid)
 	}
 
@@ -219,7 +147,10 @@ func GetAllBackupFiles() ([]string, error) {
 	var files []string
 	folder := createConfigFolderIfNotExists("backups")
 	err := filepath.Walk(folder, func(path string, info os.FileInfo, err error) error {
-		if !info.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if !info.IsDir() && strings.HasSuffix(info.Name(), ".tar.gz") {
 			files = append(files, path)
 		}
 		return nil
@@ -253,23 +184,31 @@ func deleteOldBackup() {
 }
 
 func GetFileSizeFromUrl(url string) (int64, error) {
-	resp, err := http.Head(url)
+	if url == "" {
+		return 0, errors.New("empty url")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), headTimeout)
+	defer cancel()
+	req, err := newRequest(ctx, "HEAD", url)
 	if err != nil {
 		return 0, err
 	}
-
-	// Is our request ok?
+	resp, err := headClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("Did not receive 200")
 	}
 
-	size, err := strconv.Atoi(resp.Header.Get("Content-Length"))
+	size, err := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
 	if err != nil {
 		return 0, err
 	}
 
-	return int64(size), nil
+	return size, nil
 }
 
 func CreateBackup() (string, error) {
@@ -278,31 +217,43 @@ func CreateBackup() (string, error) {
 	folder := createConfigFolderIfNotExists("backups")
 	configPath := os.Getenv("CONFIG")
 	tarballFilePath := path.Join(folder, backupFileName)
+
+	dbPath := path.Join(configPath, "podgrab.db")
+	_, err := os.Stat(dbPath)
+	if err != nil {
+		return "", errors.New(fmt.Sprintf("Could not find db file '%s', got error '%s'", dbPath, err.Error()))
+	}
+
+	// The database runs in WAL mode, so the main file alone may not hold the
+	// latest changes. VACUUM INTO writes a consistent, self-contained copy.
+	snapshotPath := path.Join(folder, ".podgrab_backup_snapshot.db")
+	os.Remove(snapshotPath)
+	defer os.Remove(snapshotPath)
+	if err := db.SnapshotTo(snapshotPath); err != nil {
+		return "", errors.New(fmt.Sprintf("Could not snapshot database, got error '%s'", err.Error()))
+	}
+
 	file, err := os.Create(tarballFilePath)
 	if err != nil {
 		return "", errors.New(fmt.Sprintf("Could not create tarball file '%s', got error '%s'", tarballFilePath, err.Error()))
 	}
 	defer file.Close()
 
-	dbPath := path.Join(configPath, "podgrab.db")
-	_, err = os.Stat(dbPath)
-	if err != nil {
-		return "", errors.New(fmt.Sprintf("Could not find db file '%s', got error '%s'", dbPath, err.Error()))
-	}
 	gzipWriter := gzip.NewWriter(file)
 	defer gzipWriter.Close()
 
 	tarWriter := tar.NewWriter(gzipWriter)
 	defer tarWriter.Close()
 
-	err = addFileToTarWriter(dbPath, tarWriter)
+	// Store it under the original db path so restoring works the same as before.
+	err = addFileToTarWriter(snapshotPath, dbPath, tarWriter)
 	if err == nil {
 		deleteOldBackup()
 	}
 	return backupFileName, err
 }
 
-func addFileToTarWriter(filePath string, tarWriter *tar.Writer) error {
+func addFileToTarWriter(filePath string, nameInArchive string, tarWriter *tar.Writer) error {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return errors.New(fmt.Sprintf("Could not open file '%s', got error '%s'", filePath, err.Error()))
@@ -315,7 +266,7 @@ func addFileToTarWriter(filePath string, tarWriter *tar.Writer) error {
 	}
 
 	header := &tar.Header{
-		Name:    filePath,
+		Name:    nameInArchive,
 		Size:    stat.Size(),
 		Mode:    int64(stat.Mode()),
 		ModTime: stat.ModTime(),
@@ -333,31 +284,6 @@ func addFileToTarWriter(filePath string, tarWriter *tar.Writer) error {
 
 	return nil
 }
-func httpClient() *http.Client {
-	client := http.Client{
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			//	r.URL.Opaque = r.URL.Path
-			return nil
-		},
-	}
-
-	return &client
-}
-
-func getRequest(url string) (*http.Request, error) {
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	setting := db.GetOrCreateSetting()
-	if len(setting.UserAgent) > 0 {
-		req.Header.Add("User-Agent", setting.UserAgent)
-	}
-
-	return req, nil
-}
-
 func createFolder(folder string, parent string) string {
 	folder = cleanFileName(folder)
 	//str := stringy.New(folder)
@@ -383,11 +309,10 @@ func deletePodcastFolder(folder string) error {
 }
 
 func getFileName(link string, title string, defaultExtension string) string {
-	fileUrl, err := url.Parse(link)
-	checkError(err)
-
-	parsed := fileUrl.Path
-	ext := filepath.Ext(parsed)
+	ext := ""
+	if fileUrl, err := url.Parse(link); err == nil {
+		ext = filepath.Ext(fileUrl.Path)
+	}
 
 	if len(ext) == 0 {
 		ext = defaultExtension
@@ -400,10 +325,4 @@ func getFileName(link string, title string, defaultExtension string) string {
 
 func cleanFileName(original string) string {
 	return sanitize.Name(original)
-}
-
-func checkError(err error) {
-	if err != nil {
-		panic(err)
-	}
 }
