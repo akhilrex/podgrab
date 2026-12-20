@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+
+cd "$(dirname "#{BASH_SOURCE[0]}")../"
+
+echo "== Removing Exiting Image =="
+docker rm -f podgrab
+
+echo "== Building Docker Image =="
+docker build --no-cache -t podgrab:dev .
+
+echo "== Starting Docker Container =="
+docker run -d \
+  --name podgrab \
+  --restart unless-stopped \
+  -p 8080:8080 \
+  -v podgrab-config:/config \
+  -v podgrab-assets:/assets \
+  podgrab:dev
+

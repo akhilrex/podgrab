@@ -1,10 +1,12 @@
 version: "2.1"
 services:
   podgrab:
-    image: akhilrex/podgrab
+    image: kmagameguy/podgrab
     container_name: podgrab
     environment:
       - CHECK_FREQUENCY=240
+      # - PODCASTINDEX_KEY=your-key ## optional: enables PodcastIndex search
+      # - PODCASTINDEX_SECRET=your-secret
     volumes:
       - /path/to/config:/config
       - /path/to/data:/assets

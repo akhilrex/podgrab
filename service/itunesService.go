@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"os"
 
 	"github.com/TheHippo/podcastindex"
-	"github.com/akhilrex/podgrab/model"
+	"github.com/kmagameguy/podgrab/model"
 )
 
 type SearchService interface {
@@ -38,18 +39,28 @@ func (service ItunesService) Query(q string) []*model.CommonSearchResultModel {
 type PodcastIndexService struct {
 }
 
-const (
-	PODCASTINDEX_KEY    = "LNGTNUAFVL9W2AQKVZ49"
-	PODCASTINDEX_SECRET = "H8tq^CZWYmAywbnngTwB$rwQHwMSR8#fJb#Bhgb3"
-)
+func podcastIndexCredentials() (key, secret string, ok bool) {
+	key, secret = os.Getenv("PODCASTINDEX_KEY"), os.Getenv("PODCASTINDEX_SECRET")
+	return key, secret, key != "" && secret != ""
+}
+
+func PodcastIndexConfigured() bool {
+	_, _, ok := podcastIndexCredentials()
+	return ok
+}
 
 func (service PodcastIndexService) Query(q string) []*model.CommonSearchResultModel {
+  var toReturn []*model.CommonSearchResultModel
+	key, secret, ok := podcastIndexCredentials()
+	if !ok {
+		log.Print("PodcastIndex search is disabled: set PODCASTINDEX_KEY and PODCASTINDEX_SECRET")
+		return toReturn
+	}
 
-	c := podcastindex.NewClient(PODCASTINDEX_KEY, PODCASTINDEX_SECRET)
-	var toReturn []*model.CommonSearchResultModel
+	c := podcastindex.NewClient(key, secret)
 	podcasts, err := c.Search(q)
 	if err != nil {
-		log.Fatal(err.Error())
+		log.Printf("PodcastIndex search failed: %v", err)
 		return toReturn
 	}
 

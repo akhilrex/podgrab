@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+
+cd "$(dirname "#{BASH_SOURCE[0]}")../"
+
+echo "== Fetching Dependencies =="
+go mod download
+
+echo "== Install govulncheck =="
+go install golang.org/x/vuln/cmd/govulncheck@latest

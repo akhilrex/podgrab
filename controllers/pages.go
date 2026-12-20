@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/akhilrex/podgrab/db"
-	"github.com/akhilrex/podgrab/model"
-	"github.com/akhilrex/podgrab/service"
+	"github.com/kmagameguy/podgrab/db"
+	"github.com/kmagameguy/podgrab/model"
+	"github.com/kmagameguy/podgrab/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -35,21 +35,34 @@ type SettingModel struct {
 	UserAgent                     string `form:"userAgent" json:"userAgent" query:"userAgent"`
 }
 
-var searchOptions = map[string]string{
-	"itunes":       "iTunes",
-	"podcastindex": "PodcastIndex",
-}
 var searchProvider = map[string]service.SearchService{
 	"itunes":       new(service.ItunesService),
 	"podcastindex": new(service.PodcastIndexService),
 }
 
+func availableSearchOptions() map[string]string {
+ 	options := map[string]string{"itunes": "iTunes"}
+ 	if service.PodcastIndexConfigured() {
+ 		options["podcastindex"] = "PodcastIndex"
+ 	}
+ 	return options
+}
+
+func pickSearcher(source string) service.SearchService {
+	if _, available := availableSearchOptions()[source]; available {
+		return searchProvider[source]
+	}
+	if service.PodcastIndexConfigured() {
+		return searchProvider["podcastindex"]
+	}
+	return searchProvider["itunes"]
+}
+
 func AddPage(c *gin.Context) {
 	setting := c.MustGet("setting").(*db.Setting)
-	c.HTML(http.StatusOK, "addPodcast.html", gin.H{"title": "Add Podcast", "setting": setting, "searchOptions": searchOptions})
+	c.HTML(http.StatusOK, "addPodcast.html", gin.H{"title": "Add Podcast", "setting": setting, "searchOptions": availableSearchOptions()})
 }
 func HomePage(c *gin.Context) {
-	//var podcasts []db.Podcast
 	podcasts := service.GetAllPodcasts("")
 	setting := c.MustGet("setting").(*db.Setting)
 	c.HTML(http.StatusOK, "index.html", gin.H{"title": "Podgrab", "podcasts": podcasts, "setting": setting})
@@ -311,11 +324,7 @@ func AllTagsPage(c *gin.Context) {
 func Search(c *gin.Context) {
 	var searchQuery SearchGPodderData
 	if c.ShouldBindQuery(&searchQuery) == nil {
-		var searcher service.SearchService
-		var isValidSearchProvider bool
-		if searcher, isValidSearchProvider = searchProvider[searchQuery.SearchSource]; !isValidSearchProvider {
-			searcher = new(service.PodcastIndexService)
-		}
+		searcher := pickSearcher(searchQuery.SearchSource)
 
 		data := searcher.Query(searchQuery.Q)
 		allPodcasts := service.GetAllPodcasts("")

@@ -8,11 +8,11 @@ import (
 	"path"
 	"strings"
 
-	"github.com/akhilrex/podgrab/model"
-	"github.com/akhilrex/podgrab/service"
+	"github.com/kmagameguy/podgrab/model"
+	"github.com/kmagameguy/podgrab/service"
 	"github.com/gin-contrib/location"
 
-	"github.com/akhilrex/podgrab/db"
+	"github.com/kmagameguy/podgrab/db"
 	"github.com/gin-gonic/gin"
 )
 

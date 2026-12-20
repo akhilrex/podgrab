@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"log"
@@ -9,12 +10,12 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/akhilrex/podgrab/controllers"
-	"github.com/akhilrex/podgrab/db"
-	"github.com/akhilrex/podgrab/service"
+	"github.com/kmagameguy/podgrab/controllers"
+	"github.com/kmagameguy/podgrab/db"
+	"github.com/kmagameguy/podgrab/internal/scheduler"
+	"github.com/kmagameguy/podgrab/service"
 	"github.com/gin-contrib/location"
 	"github.com/gin-gonic/gin"
-	"github.com/jasonlvhit/gocron"
 	_ "github.com/joho/godotenv/autoload"
 )
 
@@ -222,16 +223,31 @@ func intiCron() {
 	if err != nil {
 		checkFrequency = 30
 		log.Print(err)
+	} else if checkFrequency < 1 {
+		log.Printf("CHECK_FREQUENCY must be at least 1 minute, using the default of 30")
+		checkFrequency = 30
 	}
 	service.UnlockMissedJobs()
-	//gocron.Every(uint64(checkFrequency)).Minutes().Do(service.DownloadMissingEpisodes)
-	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.RefreshEpisodes)
-	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.CheckMissingFiles)
-	gocron.Every(uint64(checkFrequency) * 2).Minutes().Do(service.UnlockMissedJobs)
-	gocron.Every(uint64(checkFrequency) * 3).Minutes().Do(service.UpdateAllFileSizes)
-	gocron.Every(uint64(checkFrequency)).Minutes().Do(service.DownloadMissingImages)
-	gocron.Every(2).Days().Do(service.CreateBackup)
-	<-gocron.Start()
+	every := time.Duration(checkFrequency) * time.Minute
+	s := scheduler.New()
+ 	s.Every("RefreshEpisodes", every, logJobError("RefreshEpisodes", service.RefreshEpisodes))
+ 	s.Every("CheckMissingFiles", every, logJobError("CheckMissingFiles", service.CheckMissingFiles))
+ 	s.Every("UnlockMissedJobs", every*2, service.UnlockMissedJobs)
+ 	s.Every("UpdateAllFileSizes", every*3, service.UpdateAllFileSizes)
+ 	s.Every("DownloadMissingImages", every, logJobError("DownloadMissingImages", service.DownloadMissingImages))
+ 	s.EveryNDaysAtMidnight("CreateBackup", 2, logJobError("CreateBackup", func() error {
+		_, err := service.CreateBackup()
+		return err
+	}))
+	s.Run(context.Background())
+}
+
+func logJobError(name string, job func() error) func() {
+	return func() {
+		if err := job(); err != nil {
+			log.Printf("scheduled job %s failed: %v", name, err)
+		}
+	}
 }
 
 func assetEnv() {

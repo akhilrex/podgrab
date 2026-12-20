@@ -5,11 +5,8 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/akhilrex/podgrab/model"
+	"github.com/kmagameguy/podgrab/model"
 )
-
-// type GoodReadsService struct {
-// }
 
 const BASE = "https://gpodder.net"
 

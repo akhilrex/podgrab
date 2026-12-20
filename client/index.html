@@ -35,7 +35,7 @@
       }
       .grid .titleContainer{
         height: 70px;
-        
+
       }
 
       .grid .titleContainer h5{
@@ -85,7 +85,7 @@
         text-decoration: none;
         display: inline-block;
         margin-bottom: 5px;
-      }  
+      }
 
       a.pill i{
         background-color: inherit;
@@ -101,7 +101,7 @@
 
       .tag-editor>div{
         margin-bottom: 15px;;
-      } 
+      }
 
       .list hr{
         margin-top: 0.5rem;
@@ -126,7 +126,6 @@
     <div class="container">
       {{template "navbar" .}}
 
-   
       <br />
 
       <div id="app" v-cloak>
@@ -163,8 +162,6 @@
             <div class="row">
               <template  v-for="podcast in podcastGroup"  >
 
-         
-         
         <div :key="podcast.ID" class="podcasts" :title="podcast.Title"  v-bind:class="{row:layout=='list', two:layout=='grid', columns:layout=='grid'}" v-bind:id="'podcast-'+podcast.ID"  >
           <div class="columns imageContainer" v-bind:class="{two:layout=='list', twelve:layout=='grid'}">
             <a style="text-decoration: none" :href="'/podcasts/'+podcast.ID+'/view'">
@@ -172,7 +169,7 @@
               onerror="onImageError(this)"
               class="u-full-width"
               :src="getPodcastImage(podcast)"
-             
+
               v-bind:alt="podcast.Title"
             />
           </a>
@@ -182,7 +179,7 @@
             <a style="text-decoration: none" :href="'/podcasts/'+podcast.ID+'/view'">
               <h3 v-if="layout=='list'">${podcast.Title}</h3>
               <h5 v-if="layout=='grid'">${podcast.Title} </h5>
-             
+
               </a>
             </div>
            <div class="contentContainer">
@@ -190,8 +187,8 @@
 
             <div class="row">
               <div class="columns" v-bind:class="{two:layout=='list', twelve:layout=='grid'}">
-                
-                <span v-if="podcast.LastEpisode" :title="'Last Episode aired on '+getFormattedLastEpisodeDate(podcast)">${getFormattedLastEpisodeDate(podcast)}</span> 
+
+                <span v-if="podcast.LastEpisode" :title="'Last Episode aired on '+getFormattedLastEpisodeDate(podcast)">${getFormattedLastEpisodeDate(podcast)}</span>
               </div>
 
               <div
@@ -204,7 +201,7 @@
             </div>
             <div class="columns" v-bind:class="{four:layout=='list', twelve:layout=='grid'}">
               <tagger :class="isMobile?'mobile':'desktop'" v-bind:podcast="podcast" v-on:getalltags="getAllTags()"></tagger>
-              
+
             </div>
             <div class="columns"   v-bind:class="{four:layout=='list', twelve:layout=='grid'}">
               <button
@@ -217,20 +214,12 @@
                   <div :id="'deleteDdl-'+podcast.ID" style="display: none">
               <ul>
                  <li style="list-style: none;">   <button class="button" :data-id="podcast.ID" onclick="deletePodcast(this)" >Delete Files and Podcast</button></li>
-                
+
                   <li style="list-style: none;">  <button class="button" :data-id="podcast.ID" onclick="deletePodcastEpisodes(this)">Delete Files, Keep Podcast</button></li>
-                
+
                     <li style="list-style: none;">  <button class="button" :data-id="podcast.ID" onclick="deleteOnlyPodcast(this)">Keep Files, Delete Podcast</button></li>
                   </ul>
                 </div>
-              
-              <!-- <button
-                class="button button-delete"
-                title="Delete only episode files"
-                @click="deletePodcastEpisodes(podcast.ID)"
-              >
-                <i class="fas fa-folder-minus"></i>
-              </button> -->
 
               <button
                 class="button"
@@ -275,7 +264,7 @@
       <button
       class="button"
       title="Click to see details."
-      
+
       @click="showDetails(podcast)"
     >
       <i  class="fas fa-info"></i>
@@ -311,10 +300,10 @@
         a new podcast to start downloading.
       </p>
       <p>
-        Please feel free to report any issues or request any features on our github page <a target="_blank" href="https://github.com/akhilrex/podgrab">here</a>
+        Please feel free to report any issues or request any features on our github page <a target="_blank" href="https://github.com/kmagameguy/podgrab">here</a>
       </p>
     </div>
-   
+
   </template>
   <Modal v-model="showDetail">
     <table class="table" v-if="detailPodcast">
@@ -322,7 +311,7 @@
         <td>Title</td>
         <td>${detailPodcast.Title}</td>
       </tr>
-     
+
       <tr>
         <td>Author</td>
         <td>${ detailPodcast.Author }</td>
@@ -363,12 +352,12 @@
     <script src="/webassets/stopword.js"></script>
     <script src="/webassets/modal/vue-modal.umd.min.js"></script>
     <link rel="stylesheet" href="/webassets/modal/vue-modal.css">
- 
+
     <template id="editTags">
       <div class="tags">
         <div @click="editTags" style="cursor: pointer;">
-        <i class="fas fa-tags"></i> 
-       ${ commaSeparatedTags() }        
+        <i class="fas fa-tags"></i>
+       ${ commaSeparatedTags() }
       </div>
        <div v-if="editing" class="tag-editor">
          <h5>Tags: ${podcast.Title}</h5>
@@ -405,7 +394,7 @@
         template: '#editTags',
         props:['podcast'],
         computed:{
-        
+
         },
         methods:{
           createNewTag(){
@@ -419,7 +408,7 @@
                 self.tags.push(response.data);
                 self.addTag(response.data.ID);
                 self.getAllTags();
-               
+
               }).catch(showError);
           },
           setAvailableTags(){
@@ -432,7 +421,7 @@
             if(!this.tags.length){
               return "";
             }
-         
+
             toReturn= this.tags.map(function(x){return x.Label}).join(", ");
             return toReturn;
           },
@@ -451,9 +440,8 @@
                 self.setAvailableTags();
               })
           },
-        
+
         addTag(tagId,e){
-         
 
           var self=this;
              axios
@@ -472,7 +460,6 @@
               return false;
         },
         removeTag(tagId,e){
-        
 
           var self=this;
              axios
@@ -485,7 +472,7 @@
                     }
                 }
                 self.tags.splice(i,1)
-              
+
                 self.setAvailableTags();
               });
             return false;
@@ -537,9 +524,9 @@
           getPodcastImage(item){
             return "/podcasts/"+item.ID+"/image"
           },
-          removePodcast(id) {      
+          removePodcast(id) {
            const index= this.podcasts.findIndex(x=>x.ID===id);
-           this.podcasts.splice(index,1);       
+           this.podcasts.splice(index,1);
           },
           enquePodcast(id){
             if(!this.playerExists){
@@ -566,7 +553,6 @@
                   });
                 }
               })
-              
           },
           filterPodcasts(){
             if(this.filterTag===""){
@@ -626,7 +612,7 @@
                               // names must be equal
                               return 0;
                 };break;
-               
+
               }
               this.podcasts.sort(compareFunction)
           },
@@ -649,13 +635,13 @@
             }
             bytes=bytes/1024
             return `${bytes.toFixed(2)} TB`;
-          
+
           },
           getEpisodeCountTooltip(podcast){
             var title=`${podcast.DownloadedEpisodesCount} episodes (${this.getReadableSize(podcast.DownloadedEpisodesSize)}) downloaded out of total ${podcast.AllEpisodesCount} episodes (${this.getReadableSize(podcast.AllEpisodesSize)})`
             if(podcast.DownloadingEpisodesCount){
                     title+= '\n'+podcast.DownloadingEpisodesCount+' episodes ('+ this.getReadableSize(podcast.DownloadingEpisodesSize)+') in the queue.'
-            
+
             }
                 return title
           },
@@ -673,7 +659,7 @@
           },
           downloadAllEpisodes(id) { downloadAllEpisodes(id);},
           deletePodcast(id){ deletePodcast(id,()=>{
-           
+
               const index= this.podcasts.findIndex(x=>x.ID===id);
               this.podcasts.splice(index,1);
           });},
@@ -710,23 +696,23 @@
               } else {
                 this.isMobile= false
               }
-          
+
           if (screen.width <= 760) {
             this.layout='list'
           }
           this.getAllTags();
-          
+
           this.$nextTick(function () {
 
           checkUseMore();
           tippy(".deletePodcast",{
             allowHTML: true,
             content(reference) {
-             
+
               const id = reference.getAttribute('data-id');
-            
+
               const template = document.getElementById('deleteDdl-'+id);
-            
+
               return template.innerHTML;
           },
           trigger:'click',
@@ -745,7 +731,7 @@
             this.sortPodcasts(newOrder);
           },
           filterTag(newTag,oldTag){
-            
+
             if(newTag===oldTag){
               return;
             }
@@ -791,7 +777,7 @@
                 key:"lastEpisode-desc",
                 label:"Latest Episode (New First)"
               },
-              
+
               {
                 key:"dateAdded-asc",
                 label:"Date Added (Old First)"
@@ -813,8 +799,6 @@
             {{ $len := len .podcasts}}
             allPodcasts: {{if gt $len 0}} {{ .podcasts }} {{else}} [] {{end}},
         }})
-     
     </script>
-    
   </body>
 </html>

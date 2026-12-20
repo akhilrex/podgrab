@@ -4,7 +4,8 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -13,21 +14,16 @@ import (
 	"time"
 
 	"github.com/TheHippo/podcastindex"
-	"github.com/akhilrex/podgrab/db"
-	"github.com/akhilrex/podgrab/model"
 	"github.com/antchfx/xmlquery"
 	strip "github.com/grokify/html-strip-tags-go"
-	"go.uber.org/zap"
+	"github.com/kmagameguy/podgrab/db"
+	"github.com/kmagameguy/podgrab/model"
 	"gorm.io/gorm"
 )
 
-var Logger *zap.SugaredLogger
-
-func init() {
-	zapper, _ := zap.NewProduction()
-	Logger = zapper.Sugar()
-	defer zapper.Sync()
-}
+var Logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	Level: slog.LevelInfo,
+}))
 
 func ParseOpml(content string) (model.OpmlModel, error) {
 	var response model.OpmlModel
@@ -35,7 +31,6 @@ func ParseOpml(content string) (model.OpmlModel, error) {
 	return response, err
 }
 
-//FetchURL is
 func FetchURL(url string) (model.PodcastData, []byte, error) {
 	body, err := makeQuery(url)
 	if err != nil {
@@ -213,8 +208,7 @@ func AddPodcast(url string) (db.Podcast, error) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		data, body, err := FetchURL(url)
 		if err != nil {
-			fmt.Println(err.Error())
-			Logger.Errorw("Error adding podcast", err)
+			Logger.Error("Error adding podcast", "error", err)
 			return db.Podcast{}, err
 		}
 
@@ -243,17 +237,12 @@ func AddPodcast(url string) (db.Podcast, error) {
 }
 
 func AddPodcastItems(podcast *db.Podcast, newPodcast bool) error {
-	//fmt.Println("Creating: " + podcast.ID)
 	data, _, err := FetchURL(podcast.URL)
 	if err != nil {
-		//log.Fatal(err)
 		return err
 	}
 	setting := db.GetOrCreateSetting()
 	limit := setting.InitialDownloadCount
-	// if len(data.Channel.Item) < limit {
-	// 	limit = len(data.Channel.Item)
-	// }
 	var allGuids []string
 	for i := 0; i < len(data.Channel.Item); i++ {
 		obj := data.Channel.Item[i]
@@ -723,7 +712,7 @@ func makeQuery(url string) ([]byte, error) {
 
 	defer resp.Body.Close()
 	fmt.Println("Response status:", resp.Status)
-	body, err := ioutil.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 
 	return body, nil
 

@@ -34,7 +34,7 @@ type Message struct {
 func Wshandler(w http.ResponseWriter, r *http.Request) {
 	conn, err := wsupgrader.Upgrade(w, r, nil)
 	if err != nil {
-		fmt.Println("Failed to set websocket upgrade: %+v", err)
+		fmt.Printf("Failed to set websocket upgrade: %v\n", err)
 		return
 	}
 	defer conn.Close()
@@ -42,8 +42,6 @@ func Wshandler(w http.ResponseWriter, r *http.Request) {
 		var mess Message
 		err := conn.ReadJSON(&mess)
 		if err != nil {
-			//	fmt.Println("Socket Error")
-			//fmt.Println(err.Error())
 			isPlayer := activePlayers[conn] != ""
 			if isPlayer {
 				delete(activePlayers, conn)
@@ -58,7 +56,6 @@ func Wshandler(w http.ResponseWriter, r *http.Request) {
 		mess.Connection = conn
 		allConnections[conn] = mess.Identifier
 		broadcast <- mess
-		//	conn.WriteJSON(mess)
 	}
 }
 
@@ -66,7 +63,6 @@ func HandleWebsocketMessages() {
 	for {
 		// Grab the next message from the broadcast channel
 		msg := <-broadcast
-		//fmt.Println(msg)
 
 		switch msg.MessageType {
 		case "RegisterPlayer":
@@ -136,14 +132,5 @@ func HandleWebsocketMessages() {
 				})
 			}
 		}
-		// Send it out to every client that is currently connected
-		// for client := range clients {
-		// 	err := client.WriteJSON(msg)
-		// 	if err != nil {
-		// 		log.Printf("error: %v", err)
-		// 		client.Close()
-		// 		delete(clients, client)
-		// 	}
-		// }
 	}
 }

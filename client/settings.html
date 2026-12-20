@@ -14,17 +14,16 @@
             display: none;
         }
         @media (max-width: 750px) {
-        .label-body{
-      display: inline!important;
-  }
+            .label-body{
+                display: inline!important;
+            }
         }
         /* Larger than tablet */
-@media (min-width: 750px) {
-  img{
-    display: block
-  }
-
-}
+        @media (min-width: 750px) {
+            img{
+                display: block
+            }
+        }
     </style>
 </head>
 <body>
@@ -57,28 +56,23 @@
             <span class="label-body">Download episodes whenever new podcast is added</span>
         </label>
     </div>
-
         <div v-if="downloadOnAdd">
-           
         <label for="initialDownloadCount" style="display: inline-block;" >
             <span class="label-body">How many episodes to be downloaded when a new podcast is added</span>
-
-
         </label>
         &nbsp;
         <input type="number" name="initialDownloadCount" v-model.number="initialDownloadCount" min="0">
     </div>
-   
         <label for="autoDownload">
             <input type="checkbox" name="autoDownload" v-model="autoDownload">
             <span class="label-body">Automatically download new episodes to the disk</span>
         </label>
-     
+
         <label for="appendDateToFileName">
             <input type="checkbox" name="appendDateToFileName" v-model="appendDateToFileName">
             <span class="label-body">Append episode date to episode file name</span>
         </label>
-       
+
         <label for="appendEpisodeNumberToFileName">
             <input type="checkbox" name="appendEpisodeNumberToFileName" v-model="appendEpisodeNumberToFileName">
             <span class="label-body">Append episode number to episode file name</span>
@@ -112,7 +106,6 @@
             <span class="label-body">The <code>User-Agent</code> header used when downloading podcasts</span>
             <input type="text" class="u-full-width" name="userAgent" v-model="userAgent">
         </label>
-      
         <input type="submit" value="Save" class="button">
     </form>
 </div>
@@ -137,31 +130,27 @@
     <div class="columns twelve">
         <h3>More Info</h3>
         <p style="font-style: italic;">
-            This project is under active development which means I release new updates very frequently. I will eventually build the version management/update checking mechanism. Until then it is recommended that you use something like watchtower which will automatically update your containers whenever I release a new version or periodically rebuild the container with the latest image manually.
+            This project is a fork of [akhilrex/podgrab](https://github.com/akhilrex/podgrab) and is under semi-active development again.
         </p>
         <table>
             <tr>
                 <td>Current Version</td>
-                <td>  2022.07.07</td>
+                <td>  2026.12.20</td>
             </tr>
             <tr>
                 <td>Website</td>
-                <td><a href="https://github.com/akhilrex/podgrab" target="_blank">https://github.com/akhilrex/podgrab</a></td>
+                <td><a href="https://github.com/kmagameguy/podgrab" target="_blank">https://github.com/kmagameguy/podgrab</a></td>
             </tr>
             <tr>
                 <td>Found a bug</td>
-                <td><a href="https://github.com/akhilrex/podgrab/issues?q=is%3Aissue+is%3Aopen+sort%3Aupdated-desc" target="_blank" rel="noopener noreferrer">Report here</a></td>
+                <td><a href="https://github.com/kmagameguy/podgrab/issues?q=is%3Aissue+is%3Aopen+sort%3Aupdated-desc" target="_blank" rel="noopener noreferrer">Report here</a></td>
             </tr>
             <tr>
                 <td>Feature Request</td>
-                <td><a href="https://github.com/akhilrex/podgrab/issues?q=is%3Aissue+is%3Aopen+sort%3Aupdated-desc" target="_blank" rel="noopener noreferrer">Request here</a></td>
-            </tr>
-            <tr>
-                <td>Support the developer</td>
-                <td><a href="https://www.buymeacoffee.com/akhilrex" target="_blank" rel="noopener noreferrer">Buy him a beer!!</a></td>
+                <td><a href="https://github.com/kmagameguy/podgrab/issues?q=is%3Aissue+is%3Aopen+sort%3Aupdated-desc" target="_blank" rel="noopener noreferrer">Request here</a></td>
             </tr>
         </table>
-        
+
     </div>
 </div>
 
