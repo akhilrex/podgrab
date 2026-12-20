@@ -95,7 +95,7 @@ Modify the docker compose file provided [here](https://github.com/kmagameguy/pod
 ```yaml
 services:
   podgrab:
-    image: kmagameguy/podgrab
+    image: ghcr.io/kmagameguy/podgrab
     container_name: podgrab
     environment:
       - CHECK_FREQUENCY=240
