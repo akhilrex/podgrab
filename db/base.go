@@ -2,8 +2,8 @@ package db
 
 import (
 	"time"
-	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"uuid"
 )
 
 type Base struct {
@@ -14,6 +14,6 @@ type Base struct {
 }
 
 func (base *Base) BeforeCreate(tx *gorm.DB) error {
-	tx.Statement.SetColumn("ID", uuid.NewString())
+	tx.Statement.SetColumn("ID", uuid.NewV4().String())
 	return nil
 }
