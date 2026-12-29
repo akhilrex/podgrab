@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/akhilrex/podgrab/db"
@@ -68,11 +71,59 @@ func newRequest(ctx context.Context, method, url string) (*http.Request, error) 
 	return req, nil
 }
 
+// statusError is returned when a server answers with a non-2xx status.
+type statusError struct {
+	code   int
+	status string
+	url    string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("unexpected status %s for %s", e.status, e.url)
+}
+
 func checkStatus(resp *http.Response, url string) error {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("unexpected status %s for %s", resp.Status, url)
+		return &statusError{code: resp.StatusCode, status: resp.Status, url: url}
 	}
 	return nil
+}
+
+// describeDownloadError turns a download error into a short message for the UI.
+func describeDownloadError(err error) string {
+	var se *statusError
+	if errors.As(err, &se) {
+		msg := "Server returned " + se.status
+		switch se.code {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			msg += " (the host refused the request; some hosts block unknown user agents)"
+		case http.StatusNotFound, http.StatusGone:
+			msg += " (the episode file is no longer at this address)"
+		case http.StatusTooManyRequests:
+			msg += " (rate limited; it will be retried later)"
+		}
+		return msg
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return "Could not save the file: " + pe.Err.Error() + " (" + pe.Path + ")"
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return "Could not save the file: " + le.Err.Error() + " (" + le.New + ")"
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Timeout() {
+			return "Timed out connecting to the server"
+		}
+		err = ue.Err
+	}
+	msg := err.Error()
+	if len(msg) > 300 {
+		msg = msg[:300] + "…"
+	}
+	return msg
 }
 
 // stallReader cancels the request if no data is read for `idle`.
@@ -123,9 +174,13 @@ func downloadToFile(client *http.Client, link, finalPath string, stallTimeout ti
 		return err
 	}
 
+	var stalled atomic.Bool
 	var body io.Reader = resp.Body
 	if stallTimeout > 0 {
-		timer := time.AfterFunc(stallTimeout, cancel)
+		timer := time.AfterFunc(stallTimeout, func() {
+			stalled.Store(true)
+			cancel()
+		})
 		defer timer.Stop()
 		body = &stallReader{r: resp.Body, timer: timer, idle: stallTimeout}
 	}
@@ -137,8 +192,11 @@ func downloadToFile(client *http.Client, link, finalPath string, stallTimeout ti
 	}
 	if copyErr != nil {
 		os.Remove(tmpPath)
-		if ctx.Err() != nil {
-			return fmt.Errorf("download of %s stalled or timed out: %w", link, copyErr)
+		if stalled.Load() {
+			return fmt.Errorf("download stalled: no data received for %s", stallTimeout)
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("download did not finish within %s", downloadMaxTime)
 		}
 		return copyErr
 	}

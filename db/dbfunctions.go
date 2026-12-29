@@ -312,6 +312,65 @@ func GetPodcastEpisodeStats() (*[]PodcastItemStatsModel, error) {
 	return &stats, result.Error
 }
 
+// PodcastFailedStat is the number of queued episodes of a podcast whose last
+// download attempt failed, with the most recent error.
+type PodcastFailedStat struct {
+	PodcastID     string
+	Count         int
+	DownloadError string
+}
+
+func GetPodcastFailedStats() ([]PodcastFailedStat, error) {
+	var stats []PodcastFailedStat
+	// With a single max() aggregate, SQLite takes the other bare columns
+	// (download_error) from the row holding the maximum, i.e. the latest attempt.
+	result := DB.Raw(`SELECT podcast_id, count(1) AS count, download_error, max(download_attempted_at) AS last_attempt
+		FROM podcast_items
+		WHERE download_status = ? AND download_error <> ''
+		GROUP BY podcast_id`, NotDownloaded).Scan(&stats)
+	return stats, result.Error
+}
+
+// DownloadFailure describes one queued episode whose last download failed.
+type DownloadFailure struct {
+	ID                  string     `json:"id"`
+	Title               string     `json:"title"`
+	PodcastID           string     `json:"podcastId"`
+	PodcastTitle        string     `json:"podcastTitle"`
+	DownloadError       string     `json:"error"`
+	DownloadAttemptedAt *time.Time `json:"attemptedAt"`
+}
+
+func GetRecentDownloadFailures(limit int) ([]DownloadFailure, error) {
+	var failures []DownloadFailure
+	result := DB.Table("podcast_items").
+		Select("podcast_items.id, podcast_items.title, podcast_items.podcast_id, podcasts.title AS podcast_title, podcast_items.download_error, podcast_items.download_attempted_at").
+		Joins("LEFT JOIN podcasts ON podcasts.id = podcast_items.podcast_id").
+		Where("podcast_items.download_status = ? AND podcast_items.download_error <> ''", NotDownloaded).
+		Order("podcast_items.download_attempted_at DESC").
+		Limit(limit).
+		Scan(&failures)
+	return failures, result.Error
+}
+
+// GetDownloadQueueCounts returns how many episodes are queued to download and
+// how many of those failed on their last attempt.
+func GetDownloadQueueCounts() (queued int64, failed int64, err error) {
+	if err = DB.Model(&PodcastItem{}).Where("download_status = ?", NotDownloaded).Count(&queued).Error; err != nil {
+		return
+	}
+	err = DB.Model(&PodcastItem{}).Where("download_status = ? AND download_error <> ''", NotDownloaded).Count(&failed).Error
+	return
+}
+
+// SetPodcastItemDownloadError records a failed download attempt without
+// touching any other column of the episode.
+func SetPodcastItemDownloadError(id string, message string) error {
+	now := time.Now()
+	return DB.Model(&PodcastItem{}).Where("id = ?", id).
+		Updates(map[string]interface{}{"download_error": message, "download_attempted_at": now}).Error
+}
+
 func GetPodcastEpisodeDiskStats() (PodcastItemConsolidateDiskStatsModel, error) {
 	var stats []PodcastItemDiskStatsModel
 	result := DB.Model(&PodcastItem{}).Select("download_status,count(1) as count,sum(file_size) as size").Group("download_status").Find(&stats)

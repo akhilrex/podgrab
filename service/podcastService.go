@@ -94,8 +94,16 @@ func GetAllPodcasts(sorting string) *[]db.Podcast {
 		sizeMap[Key{stat.PodcastID, stat.DownloadStatus}] = stat.Size
 
 	}
+	failedMap := make(map[string]db.PodcastFailedStat)
+	if failed, err := db.GetPodcastFailedStats(); err == nil {
+		for _, stat := range failed {
+			failedMap[stat.PodcastID] = stat
+		}
+	}
 	var toReturn []db.Podcast
 	for _, podcast := range podcasts {
+		podcast.FailedEpisodesCount = failedMap[podcast.ID].Count
+		podcast.LastDownloadError = failedMap[podcast.ID].DownloadError
 		podcast.DownloadedEpisodesCount = countMap[Key{podcast.ID, db.Downloaded}]
 		podcast.DownloadingEpisodesCount = countMap[Key{podcast.ID, db.NotDownloaded}]
 		podcast.AllEpisodesCount = podcast.DownloadedEpisodesCount + podcast.DownloadingEpisodesCount + countMap[Key{podcast.ID, db.Deleted}]
@@ -478,9 +486,12 @@ func SetPodcastItemAsDownloaded(id string, location string) error {
 		podcastItem.FileSize = size
 	}
 
-	podcastItem.DownloadDate = time.Now()
+	now := time.Now()
+	podcastItem.DownloadDate = now
 	podcastItem.DownloadPath = location
 	podcastItem.DownloadStatus = db.Downloaded
+	podcastItem.DownloadError = ""
+	podcastItem.DownloadAttemptedAt = &now
 
 	return db.UpdatePodcastItem(&podcastItem)
 }
@@ -539,6 +550,7 @@ var downloadRunner singleRunner
 
 // DownloadMissingEpisodesAsync starts the download queue in the background.
 func DownloadMissingEpisodesAsync() {
+	activity.markPending()
 	GoSafe("DownloadMissingEpisodes", func() { DownloadMissingEpisodes() })
 }
 
@@ -557,6 +569,8 @@ func downloadMissingEpisodes() error {
 		return err
 	}
 	fmt.Println("Processing episodes: ", strconv.Itoa(len(*data)))
+	activity.startDownloadRun(len(*data))
+	defer activity.endDownloadRun()
 
 	concurrency := setting.MaxDownloadConcurrency
 	if concurrency < 1 {
@@ -575,17 +589,27 @@ func downloadMissingEpisodes() error {
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			ok := false
+			activity.startEpisode(item.ID, item.Title)
+			defer func() { activity.finishEpisode(item.ID, ok, true) }()
 			defer func() {
 				if r := recover(); r != nil {
 					Logger.Errorw("Panic while downloading episode", "episode", item.Title, "panic", fmt.Sprint(r))
+					db.SetPodcastItemDownloadError(item.ID, "Internal error: "+fmt.Sprint(r))
 				}
 			}()
 			url, err := Download(item.FileURL, item.Title, item.Podcast.Title, GetPodcastPrefix(&item, setting))
 			if err != nil {
-				// Leave it queued; it will be retried on the next run.
+				// Leave it queued, so it's retried on the next run, and keep
+				// the reason so the UI can show it.
+				db.SetPodcastItemDownloadError(item.ID, describeDownloadError(err))
 				return
 			}
-			SetPodcastItemAsDownloaded(item.ID, url)
+			if err := SetPodcastItemAsDownloaded(item.ID, url); err != nil {
+				db.SetPodcastItemDownloadError(item.ID, "Downloaded, but could not update the database: "+err.Error())
+				return
+			}
+			ok = true
 		}()
 	}
 	wg.Wait()
@@ -593,6 +617,9 @@ func downloadMissingEpisodes() error {
 }
 
 func CheckMissingFiles() error {
+	activity.setCheckingFiles(true)
+	defer activity.setCheckingFiles(false)
+
 	data, err := db.GetAllPodcastItemsAlreadyDownloaded()
 	setting := db.GetOrCreateSetting()
 
@@ -647,10 +674,13 @@ func DownloadSingleEpisode(podcastItemId string) error {
 	setting := db.GetOrCreateSetting()
 	SetPodcastItemAsQueuedForDownload(podcastItemId)
 
+	activity.startEpisode(podcastItem.ID, podcastItem.Title)
 	url, err := Download(podcastItem.FileURL, podcastItem.Title, podcastItem.Podcast.Title, GetPodcastPrefix(&podcastItem, setting))
+	activity.finishEpisode(podcastItem.ID, err == nil, false)
 
 	if err != nil {
 		fmt.Println(err.Error())
+		db.SetPodcastItemDownloadError(podcastItem.ID, describeDownloadError(err))
 		return err
 	}
 	err = SetPodcastItemAsDownloaded(podcastItem.ID, url)
@@ -685,6 +715,9 @@ func RefreshEpisodes() error {
 }
 
 func refreshAllPodcasts() error {
+	activity.setCheckingFeeds(true)
+	defer activity.setCheckingFeeds(false)
+
 	var data []db.Podcast
 	err := db.GetAllPodcasts(&data, "")
 

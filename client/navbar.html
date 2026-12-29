@@ -53,6 +53,47 @@
   display: none;
 }
 
+/* Scan / download status bar */
+.scan-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.6rem 0;
+  margin-bottom: 1.5rem;
+  border-bottom: 1px solid #eee;
+  font-size: 1.3rem;
+}
+.scan-bar .scan-text { flex: 1 1 20rem; }
+.scan-bar .scan-text i { margin-right: 0.4rem; }
+.scan-bar .button { margin: 0; padding: 0 1.5rem; height: 3.2rem; line-height: 3.2rem; }
+.scan-bar a.scan-toggle { cursor: pointer; white-space: nowrap; }
+.scan-failures { flex-basis: 100%; margin: 0; }
+.scan-failures li { list-style: none; margin: 0.3rem 0; }
+.scan-failures .when { opacity: 0.7; }
+.scan-ok { color: #2e9e44; }
+.scan-warn { color: #d11a2a; }
+
+/* Labels for episode counts and download state, used on several pages */
+.count-badge {
+  display: inline-block;
+  padding: 0 0.7rem;
+  margin-left: 0.4rem;
+  border-radius: 1rem;
+  font-size: 1.15rem;
+  line-height: 1.9rem;
+  white-space: nowrap;
+  text-decoration: none;
+  color: #fff;
+}
+.count-badge.queued { background: #c77d00; }
+.count-badge.failed { background: #d11a2a; }
+a.count-badge.failed:hover { color: #fff; opacity: 0.85; }
+.download-state { margin: 0 0 0.8rem 0; font-size: 1.3rem; }
+.download-state i { margin-right: 0.4rem; }
+.download-state.queued { color: #c77d00; }
+.download-state.failed { color: #d11a2a; }
+
 @media (max-width: 750px) {
 
 .drawer {
@@ -181,6 +222,20 @@ onclick="enquePodcast({{ .podcastId }})"
     </div>
   </nav>
 
+  <div class="scan-bar" id="scanBar">
+    <span class="scan-text" id="scanText">Checking download status…</span>
+    <a class="scan-toggle" id="scanFailuresToggle" style="display: none" onclick="toggleScanFailures()">Show why</a>
+    <button
+      class="button"
+      id="scanButton"
+      onclick="startScan()"
+      title="Check that downloaded files are still on disk, check every feed for new episodes, then download everything queued (failed episodes are retried)"
+    >
+      <i class="fas fa-sync-alt"></i> Scan now
+    </button>
+    <ul class="scan-failures" id="scanFailures" style="display: none"></ul>
+  </div>
+
   <div class="drawer" id="sideDrawer">
     <ul>
       <li><a  href="/">Home</a></li>
@@ -203,6 +258,176 @@ onclick="enquePodcast({{ .podcastId }})"
     function setPageTitle(content){
       document.getElementById('pageTitle').innerText=content;
     }
+
+    // Scan / download status. Polls /status every few seconds while something
+    // is running and once a minute otherwise. When counts change it fires a
+    // "podgrab:counts-changed" event that pages can listen for.
+    (function () {
+      var pollTimer = null;
+      var wasActive = false;
+      var lastProgress = -1;
+      var lastCountsEvent = 0;
+      var failuresOpen = false;
+
+      function plural(n, word) {
+        return n + " " + word + (n === 1 ? "" : "s");
+      }
+
+      function ago(iso) {
+        if (!iso) return "";
+        var seconds = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+        if (seconds < 60) return "just now";
+        if (seconds < 3600) return Math.round(seconds / 60) + " min ago";
+        if (seconds < 86400) return Math.round(seconds / 3600) + " h ago";
+        return Math.round(seconds / 86400) + " d ago";
+      }
+
+      function setText(icon, cls, text) {
+        var el = document.getElementById("scanText");
+        el.textContent = "";
+        var i = document.createElement("i");
+        i.className = "fas " + icon + (cls ? " " + cls : "");
+        el.appendChild(i);
+        el.appendChild(document.createTextNode(text));
+      }
+
+      function render(s) {
+        var button = document.getElementById("scanButton");
+        var toggle = document.getElementById("scanFailuresToggle");
+
+        if (s.checkingFiles) {
+          setText("fa-sync-alt fa-spin", "", "Checking that downloaded files are still on disk…");
+        } else if (s.checkingFeeds) {
+          setText("fa-sync-alt fa-spin", "", "Checking feeds for new episodes…");
+        } else if (s.downloading) {
+          var text = "Downloading: " + s.runDone + " of " + s.runTotal + " done";
+          if (s.runFailed) text += ", " + s.runFailed + " failed";
+          if (s.current.length) {
+            text += " · now: " + s.current[0];
+            if (s.current.length > 1) text += " (+" + (s.current.length - 1) + " more)";
+          }
+          setText("fa-download", "", text);
+        } else if (s.active) {
+          setText("fa-sync-alt fa-spin", "", "Starting scan…");
+        } else {
+          var parts = [];
+          if (s.queued === 0) {
+            parts.push("All episodes set to download are downloaded.");
+          } else {
+            var waiting = s.queued - s.failed;
+            if (waiting > 0) parts.push(plural(waiting, "episode") + " queued to download.");
+            if (s.failed > 0) parts.push(plural(s.failed, "episode") + " failed on the last try and will be retried.");
+          }
+          parts.push(
+            s.lastFeedCheck
+              ? "Feeds last checked " + ago(s.lastFeedCheck) + "."
+              : "Feeds are checked every " + s.checkFrequency + " min."
+          );
+          setText(
+            s.failed > 0 ? "fa-exclamation-triangle" : s.queued > 0 ? "fa-clock" : "fa-check-circle",
+            s.failed > 0 ? "scan-warn" : s.queued > 0 ? "" : "scan-ok",
+            parts.join(" ")
+          );
+        }
+
+        button.disabled = s.active;
+        button.lastChild.textContent = s.active ? " Scanning…" : " Scan now";
+
+        var list = document.getElementById("scanFailures");
+        list.textContent = "";
+        if (s.failed > 0 && s.recentFailures.length) {
+          toggle.style.display = "";
+          toggle.textContent = failuresOpen ? "Hide" : "Show why";
+          s.recentFailures.forEach(function (f) {
+            var li = document.createElement("li");
+            var b = document.createElement("b");
+            b.textContent = f.title;
+            li.appendChild(b);
+            if (f.podcastTitle) {
+              var a = document.createElement("a");
+              a.href = "/podcasts/" + f.podcastId + "/view";
+              a.textContent = "(" + f.podcastTitle + ")";
+              li.appendChild(document.createTextNode(" "));
+              li.appendChild(a);
+            }
+            li.appendChild(document.createTextNode(": " + f.error + " "));
+            var when = document.createElement("span");
+            when.className = "when";
+            when.textContent = ago(f.attemptedAt);
+            li.appendChild(when);
+            list.appendChild(li);
+          });
+          if (s.failed > s.recentFailures.length) {
+            var more = document.createElement("li");
+            more.className = "when";
+            more.textContent = "…and " + (s.failed - s.recentFailures.length) + " more.";
+            list.appendChild(more);
+          }
+          list.style.display = failuresOpen ? "" : "none";
+        } else {
+          toggle.style.display = "none";
+          list.style.display = "none";
+        }
+      }
+
+      function schedule(ms) {
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(poll, ms);
+      }
+
+      function handle(s) {
+        render(s);
+        var progress = s.runDone + s.runFailed;
+        var finished = wasActive && !s.active;
+        var progressed = s.active && progress !== lastProgress && Date.now() - lastCountsEvent > 8000;
+        if (finished || progressed) {
+          lastCountsEvent = Date.now();
+          window.dispatchEvent(new CustomEvent("podgrab:counts-changed", { detail: s }));
+        }
+        lastProgress = progress;
+        wasActive = s.active;
+        schedule(s.active ? 3000 : 60000);
+      }
+
+      function poll() {
+        fetch("/status", { credentials: "same-origin", cache: "no-store" })
+          .then(function (r) {
+            if (!r.ok) throw new Error(r.status);
+            return r.json();
+          })
+          .then(handle)
+          .catch(function () {
+            schedule(60000);
+          });
+      }
+
+      window.startScan = function () {
+        var button = document.getElementById("scanButton");
+        button.disabled = true;
+        fetch("/scan", { method: "POST", credentials: "same-origin" })
+          .then(function (r) {
+            if (!r.ok) throw new Error(r.status);
+            return r.json();
+          })
+          .then(function (s) {
+            wasActive = true;
+            render(s);
+            schedule(1500);
+          })
+          .catch(function () {
+            button.disabled = false;
+            setText("fa-exclamation-triangle", "scan-warn", "Could not start the scan. Is Podgrab running?");
+          });
+      };
+
+      window.toggleScanFailures = function () {
+        failuresOpen = !failuresOpen;
+        document.getElementById("scanFailures").style.display = failuresOpen ? "" : "none";
+        document.getElementById("scanFailuresToggle").textContent = failuresOpen ? "Hide" : "Show why";
+      };
+
+      poll();
+    })();
 
     function toggleMenu(){
     var sideDrawer= document.getElementById('sideDrawer')

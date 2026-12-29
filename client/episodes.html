@@ -93,6 +93,16 @@
             </div>
           </div>
 
+          {{if eq .DownloadStatus 0}}{{if .DownloadError}}
+          <p class="download-state failed">
+            <i class="fas fa-exclamation-triangle"></i>Download failed: {{ .DownloadError }}. It will be retried on the next scan.
+          </p>
+          {{else}}
+          <p class="download-state queued">
+            <i class="fas fa-clock"></i>Queued to download
+          </p>
+          {{end}}{{end}}
+
           <p class="useMore">{{ .Summary }}</p>
 
           {{if .IsPlayed }}
@@ -159,6 +169,13 @@
             title="Download to server"
             download
             ><i class="fas fa-cloud-download-alt"></i
+          ></a>
+          {{else if .DownloadError}}
+          <a
+            class="button button"
+            onclick="downloadToDisk('{{.ID}}')"
+            title="Retry download now"
+            ><i class="fas fa-redo"></i
           ></a>
           {{end}} {{end}} {{end }}
           <a

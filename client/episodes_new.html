@@ -149,6 +149,12 @@
               <small> ${getFormattedDuration(item.Duration)}</small>
             </div>
           </div>
+          <p v-if="item.DownloadStatus===0 && item.DownloadError" class="download-state failed">
+            <i class="fas fa-exclamation-triangle"></i>Download failed: ${item.DownloadError}. It will be retried on the next scan.
+          </p>
+          <p v-else-if="item.DownloadStatus===0" class="download-state queued">
+            <i class="fas fa-clock"></i>Queued to download
+          </p>
           <p class="useMore">${item.Summary }</p>
 
           <a
@@ -206,7 +212,7 @@
         ><i class="fas fa-cloud-download-alt"></i
       ></a>
       <a
-      v-if="!settings.AutoDownload && !item.DownloadPath && item.DownloadStatus===3"
+      v-if="!settings.AutoDownload && !item.DownloadPath && (item.DownloadStatus===3 || item.DownloadError)"
         class="button button"
         @click="downloadToDisk(item)"
         title="Download to server"

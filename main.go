@@ -196,6 +196,8 @@ func main() {
 	router.GET("/opml", controllers.GetOmpl)
 	router.GET("/player", controllers.PlayerPage)
 	router.GET("/rss", controllers.GetRss)
+	router.POST("/scan", controllers.ScanNow)
+	router.GET("/status", controllers.GetScanStatus)
 
 	r.GET("/ws", func(c *gin.Context) {
 		controllers.Wshandler(c.Writer, c.Request)

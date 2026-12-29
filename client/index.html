@@ -198,9 +198,10 @@
               class="columns"  v-bind:class="{two:layout=='list', twelve:layout=='grid'}"
               :title="getEpisodeCountTooltip(podcast)"
             >
-              <template v-if="podcast.DownloadingEpisodesCount">
-              (${podcast.DownloadingEpisodesCount})/</template>${podcast.DownloadedEpisodesCount}/${podcast.AllEpisodesCount}
-              episodes
+              <span class="episode-count">${podcast.DownloadedEpisodesCount} of ${podcast.AllEpisodesCount} downloaded</span>
+              <span v-if="waitingCount(podcast)" class="count-badge queued">${waitingCount(podcast)} queued</span>
+              <a v-if="podcast.FailedEpisodesCount" class="count-badge failed" :href="'/podcasts/'+podcast.ID+'/view'"
+                 :title="'Last error: '+podcast.LastDownloadError+'\nClick to see the episodes.'">${podcast.FailedEpisodesCount} failed</a>
             </div>
             <div class="columns" v-bind:class="{four:layout=='list', twelve:layout=='grid'}">
               <tagger :class="isMobile?'mobile':'desktop'" v-bind:podcast="podcast" v-on:getalltags="getAllTags()"></tagger>
@@ -651,13 +652,40 @@
             return `${bytes.toFixed(2)} TB`;
           
           },
+          // Queued episodes that haven't failed (failed ones stay queued too).
+          waitingCount(podcast){
+            return Math.max(0,(podcast.DownloadingEpisodesCount||0)-(podcast.FailedEpisodesCount||0));
+          },
           getEpisodeCountTooltip(podcast){
-            var title=`${podcast.DownloadedEpisodesCount} episodes (${this.getReadableSize(podcast.DownloadedEpisodesSize)}) downloaded out of total ${podcast.AllEpisodesCount} episodes (${this.getReadableSize(podcast.AllEpisodesSize)})`
+            var lines=[`${podcast.DownloadedEpisodesCount} of ${podcast.AllEpisodesCount} episodes downloaded (${this.getReadableSize(podcast.DownloadedEpisodesSize)})`];
             if(podcast.DownloadingEpisodesCount){
-                    title+= '\n'+podcast.DownloadingEpisodesCount+' episodes ('+ this.getReadableSize(podcast.DownloadingEpisodesSize)+') in the queue.'
-            
+              lines.push(`${podcast.DownloadingEpisodesCount} queued to download (${this.getReadableSize(podcast.DownloadingEpisodesSize)})`);
             }
-                return title
+            if(podcast.FailedEpisodesCount){
+              lines.push(`${podcast.FailedEpisodesCount} of those failed on the last try: ${podcast.LastDownloadError}`);
+            }
+            var skipped=podcast.AllEpisodesCount-podcast.DownloadedEpisodesCount-podcast.DownloadingEpisodesCount;
+            if(skipped>0){
+              lines.push(`${skipped} not set to download (older or deleted episodes)`);
+            }
+            return lines.join('\n');
+          },
+          // Re-reads the counts after a scan or download run, without
+          // reloading the page or losing the current filter and sort.
+          refreshCounts(){
+            var self=this;
+            axios.get("/podcasts").then(function(response){
+              var byId={};
+              (response.data||[]).forEach(function(p){ byId[p.ID]=p; });
+              var fields=["DownloadedEpisodesCount","DownloadingEpisodesCount","AllEpisodesCount",
+                "DownloadedEpisodesSize","DownloadingEpisodesSize","AllEpisodesSize",
+                "FailedEpisodesCount","LastDownloadError","LastEpisode"];
+              self.allPodcasts.forEach(function(podcast){
+                var fresh=byId[podcast.ID];
+                if(!fresh){return;}
+                fields.forEach(function(f){ self.$set(podcast,f,fresh[f]); });
+              });
+            }).catch(function(){});
           },
           getFormattedLastEpisodeDate(podcast){
            const options={month:"short", day:"numeric", year:"numeric"}
@@ -689,6 +717,8 @@
           },
         },
         mounted(){
+          var self=this;
+          window.addEventListener("podgrab:counts-changed",function(){ self.refreshCounts(); });
           if(localStorage && localStorage.sortOrder){
             this.sortOrder=localStorage.sortOrder;
             this.sortPodcasts(this.sortOrder);

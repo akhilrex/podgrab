@@ -31,6 +31,11 @@ type Podcast struct {
 	DownloadingEpisodesSize int64 `gorm:"-"`
 	AllEpisodesSize         int64 `gorm:"-"`
 
+	// Queued episodes whose last download attempt failed, and the most
+	// recent reason. Filled in with the other counts, not stored.
+	FailedEpisodesCount int    `gorm:"-"`
+	LastDownloadError   string `gorm:"-"`
+
 	IsPaused bool `gorm:"default:false"`
 }
 
@@ -67,6 +72,10 @@ type PodcastItem struct {
 	LocalImage string
 
 	FileSize int64 `gorm:"index:idx_podcast_items_stats,priority:3"`
+
+	// Why the last download attempt failed; cleared once the episode downloads.
+	DownloadError       string
+	DownloadAttemptedAt *time.Time
 }
 
 type DownloadStatus int
